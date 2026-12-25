@@ -229,6 +229,7 @@ struct Hy41Engine::Workspace {
     __nv_bfloat16* d_sh_mid           = nullptr; // [max_m, moe_inter_loc]
     __nv_bfloat16* d_sh_out           = nullptr; // [max_m, 3072]
     kernels::Nvfp4MoeScratch moe_sc;
+    kernels::JanghtMoeScratch janght_sc;
 
     // LM Head & Logits
     float*               d_logits_loc    = nullptr; // [16, vocab_loc]
@@ -305,6 +306,7 @@ void Hy41Engine::destroy() {
         cf(ws_->moe_sc.d_mid); cf(ws_->moe_sc.d_exp_counts); cf(ws_->moe_sc.d_exp_offsets);
         cf(ws_->moe_sc.d_sorted_pairs); cf(ws_->moe_sc.d_active_exps); cf(ws_->moe_sc.d_num_active);
         cf(ws_->moe_sc.d_act_fp4); cf(ws_->moe_sc.d_act_sf); cf(ws_->moe_sc.d_act_row_s2); cf(ws_->moe_sc.d_out_f32); cf(ws_->moe_sc.d_pair_out);
+        ws_->janght_sc.destroy();
         cf(ws_->d_logits_loc); cf(ws_->d_logits_all); cf(ws_->d_argmax_loc); cf(ws_->d_argmax_all);
         if (ws_->h_argmax_all) { cudaFreeHost(ws_->h_argmax_all); ws_->h_argmax_all = nullptr; }
         cf(ws_->mx_ws.d_lt_ws); cf(ws_->mx_ws.d_act_fp8); cf(ws_->mx_ws.d_act_sc_swz);
@@ -553,18 +555,21 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     alloc(ws_->d_sh_mid, static_cast<size_t>(max_m) * moe_inter_loc);
     alloc(ws_->d_sh_out, static_cast<size_t>(max_m) * kHidden);
 
-    alloc(ws_->moe_sc.d_mid, static_cast<size_t>(max_m) * kTopK * moe_inter_loc);
-    alloc(ws_->moe_sc.d_exp_counts, kNumRoutedExperts);
-    alloc(ws_->moe_sc.d_exp_offsets, kNumRoutedExperts + 1);
-    alloc(ws_->moe_sc.d_sorted_pairs, static_cast<size_t>(max_m) * kTopK);
-    alloc(ws_->moe_sc.d_active_exps, kNumRoutedExperts);
-    alloc(ws_->moe_sc.d_num_active, 1);
-    const size_t max_act_k = std::max<size_t>(kLatentDim, moe_inter_loc);
-    alloc(ws_->moe_sc.d_act_fp4, static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
-    alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
-    alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
-    alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
-    alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(256) * kTopK * kLatentDim);
+    if (weights_.janght_layers() < kNumLayers - 1) {
+        alloc(ws_->moe_sc.d_mid, static_cast<size_t>(max_m) * kTopK * moe_inter_loc);
+        alloc(ws_->moe_sc.d_exp_counts, kNumRoutedExperts);
+        alloc(ws_->moe_sc.d_exp_offsets, kNumRoutedExperts + 1);
+        alloc(ws_->moe_sc.d_sorted_pairs, static_cast<size_t>(max_m) * kTopK);
+        alloc(ws_->moe_sc.d_active_exps, kNumRoutedExperts);
+        alloc(ws_->moe_sc.d_num_active, 1);
+        const size_t max_act_k = std::max<size_t>(kLatentDim, moe_inter_loc);
+        alloc(ws_->moe_sc.d_act_fp4, static_cast<size_t>(max_m) * kTopK * (max_act_k / 2));
+        alloc(ws_->moe_sc.d_act_sf, static_cast<size_t>(max_m) * kTopK * (max_act_k / 16));
+        alloc(ws_->moe_sc.d_act_row_s2, static_cast<size_t>(max_m) * kTopK);
+        alloc(ws_->moe_sc.d_out_f32, static_cast<size_t>(max_m) * kLatentDim);
+        alloc(ws_->moe_sc.d_pair_out, static_cast<size_t>(256) * kTopK * kLatentDim);
+    }
+    if (weights_.janght_layers() > 0) ws_->janght_sc.init(max_m, moe_inter_loc);
 
     alloc(ws_->d_logits_loc, static_cast<size_t>(16) * weights_.vocab_loc());
     alloc(ws_->d_logits_all, static_cast<size_t>(16) * kVocab);
@@ -714,6 +719,21 @@ bool Hy41Engine::truncate_sequence_to(int keep_len) {
         state_.engram_tail = sp.tail_after(keep_len);
     }
     return true;
+}
+
+// Routed experts of one layer on d_latent_in, in whichever format the pack holds them
+void Hy41Engine::launch_latent_moe(const LatentMoeWeights& moe, int n) {
+    if (moe.is_janght) {
+        kernels::launch_janght_latent_moe(
+            ws_->d_latent_in, ws_->d_route_ids, ws_->d_route_w, moe.jt_gate, moe.jt_up, moe.jt_down,
+            ws_->d_latent_out, ws_->janght_sc, n, kSwigluLimit, stream_);
+        return;
+    }
+    kernels::launch_nvfp4_latent_moe(
+        ws_->d_latent_in, ws_->d_route_ids, ws_->d_route_w,
+        moe.exp_gu_w, moe.exp_gu_s, moe.exp_g_s2, moe.exp_u_s2,
+        moe.exp_dn_w, moe.exp_dn_s, moe.exp_dn_s2,
+        ws_->d_latent_out, ws_->moe_sc, n, moe.inter_loc, kSwigluLimit, stream_);
 }
 
 bool Hy41Engine::execute_dp_prefill_impl(
@@ -1162,17 +1182,32 @@ bool Hy41Engine::execute_dp_prefill_impl(
                 ws_->d_dp_latent_loc, M_loc, kLatentDim, kHidden, ws_->mx_ws, cublas_, stream_, reuse_normed_moe);
 
             // Pack local NVFP4 activations + routing (976 B/tok = 3.2x less wire!)
-            kernels::launch_pack_moe_ag_nvfp4(
-                ws_->d_dp_latent_loc, ws_->d_route_ids, ws_->d_route_w,
-                ws_->d_dp_moe_pack_loc, M_loc, valid_loc, stream_);
+            // JANGHT experts take the BF16 input instead: only the routing is set aside here, because it is gathered into its own buffers
+            const size_t route_bytes = static_cast<size_t>(M_loc) * kTopK * sizeof(int32_t);
+            if (L.moe.is_janght) {
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_dp_moe_pack_loc, ws_->d_route_ids, route_bytes, cudaMemcpyDeviceToDevice, stream_));
+                HY41_CUDA_CHECK(cudaMemcpyAsync(ws_->d_dp_moe_pack_loc + route_bytes, ws_->d_route_w, route_bytes, cudaMemcpyDeviceToDevice, stream_));
+            } else {
+                kernels::launch_pack_moe_ag_nvfp4(
+                    ws_->d_dp_latent_loc, ws_->d_route_ids, ws_->d_route_w,
+                    ws_->d_dp_moe_pack_loc, M_loc, valid_loc, stream_);
+            }
             mark_add(prof_.moe_ms);
 
             // OVERLAP #3A: Run MoE AG on comm_stream_ WHILE stream_ computes sh_gu_full_mx + swiglu!
             mark_start();
             handoff_to_comm();
-            comm_.ring_allgather_bulk(
-                ws_->d_dp_moe_pack_loc, ws_->d_dp_moe_pack_all,
-                static_cast<size_t>(M_loc) * kernels::kMoeAgPackBytes, cstream);
+            if (L.moe.is_janght) {
+                comm_.ring_allgather_bulk(
+                    ws_->d_dp_latent_loc, ws_->d_latent_in,
+                    static_cast<size_t>(M_loc) * kLatentDim * sizeof(__nv_bfloat16), cstream);
+                comm_.ring_allgather_bulk(ws_->d_dp_moe_pack_loc, ws_->d_route_ids, route_bytes, cstream);
+                comm_.ring_allgather_bulk(ws_->d_dp_moe_pack_loc + route_bytes, ws_->d_route_w, route_bytes, cstream);
+            } else {
+                comm_.ring_allgather_bulk(
+                    ws_->d_dp_moe_pack_loc, ws_->d_dp_moe_pack_all,
+                    static_cast<size_t>(M_loc) * kernels::kMoeAgPackBytes, cstream);
+            }
             mark_add(prof_.comm_ms);
             if (use_overlap) HY41_CUDA_CHECK(cudaEventRecord(ev_comm_to_comp_, comm_stream_));
 
@@ -1183,15 +1218,19 @@ bool Hy41Engine::execute_dp_prefill_impl(
             if (use_overlap) HY41_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_comm_to_comp_, 0));
 
             mark_start();
-            kernels::launch_unpack_moe_ag_nvfp4(
-                ws_->d_dp_moe_pack_all,
-                ws_->moe_sc.d_act_fp4, ws_->moe_sc.d_act_sf, ws_->moe_sc.d_act_row_s2,
-                ws_->d_route_ids, ws_->d_route_w, M_pad, stream_);
-            kernels::launch_nvfp4_latent_moe_prequant(
-                ws_->d_route_ids, ws_->d_route_w,
-                L.moe.exp_gu_w, L.moe.exp_gu_s, L.moe.exp_g_s2, L.moe.exp_u_s2,
-                L.moe.exp_dn_w, L.moe.exp_dn_s, L.moe.exp_dn_s2,
-                ws_->d_latent_out, ws_->moe_sc, M_pad, L.moe.inter_loc, kSwigluLimit, stream_);
+            if (L.moe.is_janght) {
+                launch_latent_moe(L.moe, M_pad);
+            } else {
+                kernels::launch_unpack_moe_ag_nvfp4(
+                    ws_->d_dp_moe_pack_all,
+                    ws_->moe_sc.d_act_fp4, ws_->moe_sc.d_act_sf, ws_->moe_sc.d_act_row_s2,
+                    ws_->d_route_ids, ws_->d_route_w, M_pad, stream_);
+                kernels::launch_nvfp4_latent_moe_prequant(
+                    ws_->d_route_ids, ws_->d_route_w,
+                    L.moe.exp_gu_w, L.moe.exp_gu_s, L.moe.exp_g_s2, L.moe.exp_u_s2,
+                    L.moe.exp_dn_w, L.moe.exp_dn_s, L.moe.exp_dn_s2,
+                    ws_->d_latent_out, ws_->moe_sc, M_pad, L.moe.inter_loc, kSwigluLimit, stream_);
+            }
             mark_add(prof_.moe_ms);
 
             // OVERLAP #3B: Run ReduceScatter on comm_stream_ WHILE stream_ computes sh_dn_full_mx!
@@ -1594,11 +1633,7 @@ bool Hy41Engine::execute_forward_impl(
                         kernels::launch_mxfp8_linear(
                             ws_->d_normed, L.moe.lat_dn_mx, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_dn_w), nullptr,
                             ws_->d_latent_in, n, kLatentDim, kHidden, ws_->mx_ws, cublas_, stream_);
-                        kernels::launch_nvfp4_latent_moe(
-                            ws_->d_latent_in, ws_->d_route_ids, ws_->d_route_w,
-                            L.moe.exp_gu_w, L.moe.exp_gu_s, L.moe.exp_g_s2, L.moe.exp_u_s2,
-                            L.moe.exp_dn_w, L.moe.exp_dn_s, L.moe.exp_dn_s2,
-                            ws_->d_latent_out, ws_->moe_sc, n, L.moe.inter_loc, kSwigluLimit, stream_);
+                        launch_latent_moe(L.moe, n);
                         kernels::launch_mxfp8_linear(
                             ws_->d_latent_out, L.moe.lat_up_mx, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_up_w), nullptr,
                             ws_->d_branch_local, n, kHidden, kLatentDim, ws_->mx_ws, cublas_, stream_);
@@ -2113,11 +2148,7 @@ bool Hy41Engine::execute_forward_impl(
             kernels::launch_mxfp8_linear(
                 ws_->d_normed, L.moe.lat_dn_mx, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_dn_w), nullptr,
                 ws_->d_latent_in, n, kLatentDim, kHidden, ws_->mx_ws, cublas_, stream_, reuse_normed_moe);
-            kernels::launch_nvfp4_latent_moe(
-                ws_->d_latent_in, ws_->d_route_ids, ws_->d_route_w,
-                L.moe.exp_gu_w, L.moe.exp_gu_s, L.moe.exp_g_s2, L.moe.exp_u_s2,
-                L.moe.exp_dn_w, L.moe.exp_dn_s, L.moe.exp_dn_s2,
-                ws_->d_latent_out, ws_->moe_sc, n, L.moe.inter_loc, kSwigluLimit, stream_);
+            launch_latent_moe(L.moe, n);
             kernels::launch_mxfp8_linear(
                 ws_->d_latent_out, L.moe.lat_up_mx, reinterpret_cast<const __nv_bfloat16*>(L.moe.lat_up_w), nullptr,
                 ws_->d_branch_local, n, kHidden, kLatentDim, ws_->mx_ws, cublas_, stream_);

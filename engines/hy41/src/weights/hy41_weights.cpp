@@ -45,6 +45,65 @@ void ModelWeights::destroy() {
     arena_bytes_ = 0;
 }
 
+// Fills one JANGHT projection from the tensor table. Rate and outlier count come from the shapes.
+// Returns an empty string, or what is wrong with the pack.
+template <class Find, class Ptr>
+static std::string load_janght_proj(int layer, int proj, int world, Find&& find, Ptr&& ptr, ExpertProjWeights& w) {
+    const bool dn = (proj == kProjDown);
+    const uint32_t loc = static_cast<uint32_t>(kMoeInter / world);
+    w = ExpertProjWeights{};
+    w.E = kNumRoutedExperts;
+    w.N = dn ? kLatentDim : static_cast<int>(loc);
+    w.K = dn ? static_cast<int>(loc) : kLatentDim;
+
+    std::string bad;
+    // Checked tensor pointer: null when absent (an error if required) or when dtype / shape are wrong
+    auto get = [&](int field, bool required, std::initializer_list<uint32_t> want) -> const uint8_t* {
+        const std::string n = janght_pack_name(layer, janght_pack_proj(proj, field), field);
+        const PackTensorDesc* d = find(n);
+        if (!d) {
+            if (required && bad.empty()) bad = "missing " + n;
+            return nullptr;
+        }
+        uint32_t i = 0;
+        bool ok = d->dtype == kJanghtFieldInfo[field].pack_dtype && d->ndim == want.size();
+        for (uint32_t v : want) ok = ok && d->shape[i++] == v;
+        if (!ok) {
+            if (bad.empty()) bad = "unexpected shape or type for " + n;
+            return nullptr;
+        }
+        return ptr(n);
+    };
+    const uint32_t E = kNumRoutedExperts, N = static_cast<uint32_t>(w.N), K = static_cast<uint32_t>(w.K);
+
+    if (const PackTensorDesc* jh = find(janght_pack_name(layer, proj, kJhPacked)); jh && dn) {
+        w.scheme  = ExpertScheme::Jangh;
+        w.jh_bits = jangh_bits_from_words(K, jh->shape[2]);
+        if (!w.jh_bits) return "unknown JANGH rate in " + std::string(jh->name);
+        w.tq2_packed = reinterpret_cast<const uint32_t*>(get(kJhPacked, true, {E, N, jh->shape[2]}));
+        w.tq2_scales = get(kJhScales, true, {E, N});
+        return bad;
+    }
+    const PackTensorDesc* pk = find(janght_pack_name(layer, proj, kJtPacked));
+    if (!pk) return "missing " + janght_pack_name(layer, proj, kJtPacked);
+    w.scheme  = ExpertScheme::Jangt;
+    w.W       = static_cast<int>(pk->shape[2]);
+    w.bits_x2 = jangt_rate_from_words(K, pk->shape[2]);
+    if (!w.bits_x2) return "unknown JANGT rate in " + std::string(pk->name);
+    w.jt_packed = reinterpret_cast<const uint32_t*>(get(kJtPacked, true, {E, N, pk->shape[2]}));
+    w.jt_scale  = reinterpret_cast<const float*>(get(kJtScale, true, {E, N}));
+    w.jt_su     = reinterpret_cast<const float*>(get(kJtSu, true, {K}));
+    w.jt_cs     = reinterpret_cast<const float*>(get(kJtCs, false, {E, K}));
+    if (const PackTensorDesc* oc = find(janght_pack_name(layer, janght_pack_proj(proj, kJtOcol), kJtOcol))) {
+        const uint32_t O = oc->shape[1];
+        if (O == 0 || O > static_cast<uint32_t>(kJangtMaxOut)) return "unsupported outlier count in " + std::string(oc->name);
+        w.n_out   = static_cast<int>(O);
+        w.jt_ocol = reinterpret_cast<const int32_t*>(get(kJtOcol, true, {E, O}));
+        w.jt_wout = get(kJtWout, true, {E, N, O});
+    }
+    return bad;
+}
+
 static bool pread_full(int fd, void* dst, size_t n, uint64_t off) {
     uint8_t* p = static_cast<uint8_t*>(dst);
     while (n > 0) {
@@ -77,7 +136,7 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         if (err) *err = "Failed reading PackHeader from " + pack_path;
         return false;
     }
-    if (hdr.magic != kPackMagic || hdr.version != kPackVersion) {
+    if (hdr.magic != kPackMagic || (hdr.version != kPackVersion && hdr.version != kPackVersionJanght)) {
         ::close(fd_hdr);
         if (err) *err = "Invalid magic/version in " + pack_path;
         return false;
@@ -210,6 +269,12 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
         return false;
     }
 
+    auto find = [&](const std::string& name) -> const PackTensorDesc* {
+        auto it = by_name.find(name);
+        return it == by_name.end() ? nullptr : &it->second;
+    };
+
+    janght_layers_ = 0;
     for (int i = 0; i < kNumLayers; ++i) {
         const std::string p = "L" + std::to_string(i) + ".";
         LayerWeights& L = layers[i];
@@ -283,6 +348,25 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
             L.moe.exp_dn_s      = pu8(p + "moe.exp_dn_s");
             L.moe.exp_dn_s2     = pf32(p + "moe.exp_dn_s2");
             L.moe.exp_dn_in_gs  = pf32(p + "moe.exp_dn_in_gs");
+
+            L.moe.is_janght = find(janght_pack_name(i, kProjGate, kJtPacked)) != nullptr;
+            std::string bad;
+            if (L.moe.is_janght) {
+                ++janght_layers_;
+                bad = load_janght_proj(i, kProjGate, tp_world_, find, ptr, L.moe.jt_gate);
+                if (bad.empty()) bad = load_janght_proj(i, kProjUp, tp_world_, find, ptr, L.moe.jt_up);
+                if (bad.empty()) bad = load_janght_proj(i, kProjDown, tp_world_, find, ptr, L.moe.jt_down);
+                if (bad.empty() && L.moe.jt_gate.bits_x2 != L.moe.jt_up.bits_x2)
+                    bad = "gate and up differ in rate in layer " + std::to_string(i);
+            } else if (!L.moe.exp_gu_w || !L.moe.exp_gu_s || !L.moe.exp_g_s2 || !L.moe.exp_u_s2 ||
+                       !L.moe.exp_dn_w || !L.moe.exp_dn_s || !L.moe.exp_dn_s2) {
+                bad = "no expert weights for layer " + std::to_string(i);
+            }
+            if (!bad.empty()) {
+                destroy();
+                if (err) *err = "Bad experts in " + pack_path + ": " + bad;
+                return false;
+            }
         }
     }
 
@@ -326,10 +410,10 @@ bool ModelWeights::load(const std::string& pack_path, int expected_rank, int exp
     }
 
     load_secs_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[hy41_weights] Rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | DFly2.1=%s\n",
+    std::fprintf(stderr, "[hy41_weights] Rank %d/%d loaded %.2f GiB in %.2fs (%.2f GB/s) | DFly2.1=%s | JANGHT expert layers=%d\n",
                  tp_rank_, tp_world_, arena_bytes_ / double(1ULL << 30), load_secs_,
                  (arena_bytes_ / double(1ULL << 30)) / std::max(load_secs_, 1e-6),
-                 dfly.present ? "YES" : "NO");
+                 dfly.present ? "YES" : "NO", janght_layers_);
     return true;
 }
 

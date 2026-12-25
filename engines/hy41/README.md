@@ -77,6 +77,35 @@ huggingface-cli download lyber-ai/Hy4.1-flash-UNCENSORED-NVFP4 --local-dir ~/mod
 
 Distribute `rank{r}.hy41` to each Spark (plus `tokenizer.json` on Rank 0), and place 1 Engram table per Spark for `TP=4` (`rk1: L1`, `rk2: L11`, `rk3: L21`, `rk4: L31`) or 2 tables per Spark for `TP=2` (`rk1: L1,L21`, `rk2: L11,L31`) — ownership is automatically negotiated across all ranks at startup.
 
+#### Smaller experts (JANGHT)
+
+`hy41_pack --experts <dir>` replaces the NVFP4 experts of every layer found in `<dir>` with JANGHT ones; the other
+layers keep NVFP4, so a single converted layer can be tried first. Without `--experts`, JANGHT tensors inside the
+model directory are used. Rates can differ per layer and per projection (gate and up must match). Tensor names and
+shapes: `include/hy41_janght.h`. Trunk stays BF16. Pack sizes per rank, all 41 MoE layers at one rate:
+
+| Experts | 1x | 2x | 4x |
+|---|---:|---:|---:|
+| NVFP4 | 92.48 GiB | 47.41 GiB | 24.87 GiB |
+| JANGT 3 bit | 67.61 GiB | 35.16 GiB | 18.93 GiB |
+| JANGT 2.5 bit | 58.97 GiB | 30.83 GiB | 16.76 GiB |
+| JANGT 2 bit | 50.32 GiB | 26.51 GiB | 14.60 GiB |
+
+Decode is exact. Prefill above 64 rows rounds activations and decoded weights to 4-bit floats for speed;
+`HY41_PREFILL_JANGHT_EXACT=1` turns that off to measure what it costs.
+
+```bash
+python3 tests/test_janght_pack.py build/hy41_pack   # pack writer, CPU only, ~10 s
+./build/test_janght_moe                             # kernels against a CPU oracle + timing, one GPU, no model
+```
+
+How much a smaller pack changes the model's word choices, on the same text:
+
+```bash
+./build/hy41_logprobs --pack /path/nvfp4 --tp 2 --peers <ip> --text a.txt --text b.txt --out ref.hylp
+./build/hy41_logprobs --pack /path/3bit --ref ref.hylp   # loss change, KL, how often the top word is the same
+```
+
 ### 2. Start OpenAI + Anthropic HTTP/SSE Server
 
 ```bash

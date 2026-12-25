@@ -5,12 +5,18 @@
 // and writes pre-sharded, pre-fused 4096B-aligned `rank{0..TP-1}.hy41` packs
 // for TP=1, TP=2, or TP=4 with <2 GiB peak RAM using direct pwrite()!
 //
+// Routed experts can also be JANGHT (smaller than NVFP4, format in hy41_janght.h): from --model
+// itself, or from a second directory given with --experts. Layers it covers use JANGHT, the rest
+// keep their NVFP4 experts.
+//
 // Also streams the 4x 29.5 GiB Engram embedding tables directly into flat
 // O_DIRECT-ready `engram_L{1,11,21,31}.bin` files (or skips if already present).
 // ============================================================================
 
 #include "hy41_config.h"
+#include "hy41_janght.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -320,7 +326,7 @@ struct PackLayout {
     uint64_t cur_off = 0;
 
     void add(const std::string& name, TensorDtype dt,
-             std::initializer_list<uint32_t> shape, uint64_t align = 256)
+             const std::vector<uint32_t>& shape, uint64_t align = 256)
     {
         PackTensorDesc d{};
         std::snprintf(d.name, sizeof(d.name), "%s", name.c_str());
@@ -332,7 +338,8 @@ struct PackLayout {
             d.shape[i++] = s;
             elems *= s;
         }
-        uint64_t esz = (dt == kDtypeF32 || dt == kDtypeI32) ? 4 : (dt == kDtypeBF16 ? 2 : 1);
+        uint64_t esz = (dt == kDtypeF32 || dt == kDtypeI32 || dt == kDtypeU32) ? 4
+                     : ((dt == kDtypeBF16 || dt == kDtypeF16) ? 2 : 1);
         d.nbytes = elems * esz;
         cur_off = align_up(cur_off, align);
         d.offset = cur_off;
@@ -346,7 +353,129 @@ struct PackLayout {
     }
 };
 
-static PackLayout build_layout(int rank, int world, bool has_dfly2) {
+// JANGHT expert tensors found in the source checkpoint
+struct JanghtTensor {
+    std::string file;
+    SafetensorInfo info;
+    uint32_t width = 0; // words per row (packed) or outlier columns (jt_ocol, jt_wout)
+};
+struct JanghtLayer {
+    bool present = false;
+    JanghtTensor t[3][kJanghtFields];
+    bool has(int proj, int field) const { return !t[proj][field].file.empty(); }
+};
+using JanghtLayers = std::array<JanghtLayer, kNumLayers>;
+
+static bool read_janght_expert(int fd, const JanghtTensor& t, uint64_t e, std::vector<uint8_t>& buf, size_t bytes) {
+    buf.resize(bytes);
+    return pread_exact(fd, buf.data(), bytes, t.info.data_off + e * bytes);
+}
+
+// gate and up must agree on every field the kernels take from gate alone
+static std::string check_janght_gate_up(const JanghtLayer& L, int layer) {
+    std::vector<uint8_t> a, b;
+    for (int f = 0; f < kJanghtFields; ++f) {
+        if (!janght_shared_gate_up(f)) continue;
+        const JanghtTensor& g = L.t[kProjGate][f];
+        const JanghtTensor& u = L.t[kProjUp][f];
+        if (g.file.empty() && u.file.empty()) continue;
+        const size_t n = static_cast<size_t>(g.info.nbytes);
+        bool same = !g.file.empty() && !u.file.empty() && g.info.nbytes == u.info.nbytes;
+        if (same) {
+            const int fg = ::open(g.file.c_str(), O_RDONLY), fu = ::open(u.file.c_str(), O_RDONLY);
+            same = fg >= 0 && fu >= 0 && read_janght_expert(fg, g, 0, a, n) && read_janght_expert(fu, u, 0, b, n) && a == b;
+            if (fg >= 0) ::close(fg);
+            if (fu >= 0) ::close(fu);
+        }
+        if (!same)
+            return "layer " + std::to_string(layer) + ": gate_proj and up_proj must have the same " +
+                   kJanghtFieldInfo[f].suffix + " (the engine rotates one input for both)";
+    }
+    return {};
+}
+
+// Outlier tensors whose columns are all -1 change nothing but would put the layer on the slower
+// outlier path, so they are left out of the pack. Returns false on a read error.
+static bool drop_unused_outliers(JanghtLayer& L) {
+    for (int proj = 0; proj < 3; ++proj) {
+        if (!L.has(proj, kJtOcol)) continue;
+        const JanghtTensor& t = L.t[proj][kJtOcol];
+        std::vector<uint8_t> buf;
+        const int fd = ::open(t.file.c_str(), O_RDONLY);
+        const bool ok = fd >= 0 && read_janght_expert(fd, t, 0, buf, static_cast<size_t>(t.info.nbytes));
+        if (fd >= 0) ::close(fd);
+        if (!ok) return false;
+        const int32_t* c = reinterpret_cast<const int32_t*>(buf.data());
+        if (std::all_of(c, c + buf.size() / sizeof(int32_t), [](int32_t v) { return v < 0; }))
+            L.t[proj][kJtOcol] = L.t[proj][kJtWout] = JanghtTensor{};
+    }
+    return true;
+}
+
+// Finds and checks every JANGHT expert tensor in `files`. Returns an error message, or nothing.
+static std::string scan_janght(const std::vector<std::string>& files, JanghtLayers& out, int& n_layers) {
+    for (const std::string& file : files) {
+        std::unordered_map<std::string, SafetensorInfo> hdr;
+        if (!parse_safetensors_header(file, hdr)) return "cannot read the header of " + file;
+        for (const auto& [name, info] : hdr) {
+            int layer = 0, proj = 0, field = 0;
+            if (!parse_janght_name(name, layer, proj, field)) continue;
+            if (layer < 1 || layer >= kNumLayers) return name + ": this layer has no routed experts";
+            JanghtTensor& t = out[layer].t[proj][field];
+            if (!t.file.empty()) return name + " appears twice";
+            t.file = file;
+            t.info = info;
+            out[layer].present = true;
+
+            const std::vector<uint64_t>& s = info.shape;
+            const bool dn = (proj == kProjDown);
+            const uint64_t n = dn ? kLatentDim : kMoeInter, k = dn ? kMoeInter : kLatentDim;
+            if (info.dtype != kJanghtFieldInfo[field].dtype) return name + ": type " + info.dtype + ", expected " + kJanghtFieldInfo[field].dtype;
+            bool ok = true;
+            switch (field) {
+                case kJtPacked:
+                case kJhPacked:
+                case kJtWout:   ok = s.size() == 3 && s[0] == kNumRoutedExperts && s[1] == n; if (ok) t.width = static_cast<uint32_t>(s[2]); break;
+                case kJtScale:
+                case kJhScales: ok = s.size() == 2 && s[0] == kNumRoutedExperts && s[1] == n; break;
+                case kJtSu:     ok = s.size() == 1 && s[0] == k; break;
+                case kJtCs:     ok = s.size() == 2 && s[0] == kNumRoutedExperts && s[1] == k; break;
+                case kJtOcol:   ok = s.size() == 2 && s[0] == kNumRoutedExperts; if (ok) t.width = static_cast<uint32_t>(s[1]); break;
+                default: break;
+            }
+            if (ok && field == kJtPacked) ok = jangt_rate_from_words(static_cast<uint32_t>(k), t.width) != 0;
+            if (ok && field == kJhPacked) ok = dn && jangh_bits_from_words(static_cast<uint32_t>(k), t.width) != 0;
+            if (ok && (field == kJtOcol || field == kJtWout)) ok = t.width >= 1 && t.width <= kJangtMaxOut;
+            if (ok) {
+                const JanghtSlice sl = janght_slice(proj, field, t.width, 1);
+                ok = info.nbytes == sl.src_bytes * (janght_has_expert_dim(field) ? kNumRoutedExperts : 1ULL);
+            }
+            if (!ok) return name + ": unexpected shape for Hy4.1-flash";
+        }
+    }
+    n_layers = 0;
+    for (int i = 1; i < kNumLayers; ++i) {
+        JanghtLayer& L = out[i];
+        if (!L.present) continue;
+        ++n_layers;
+        for (int proj = 0; proj < 3; ++proj) {
+            const std::string at = "layer " + std::to_string(i) + " " + kJanghtProjName[proj] + ": ";
+            const bool jh = L.has(proj, kJhPacked);
+            if (jh == L.has(proj, kJtPacked)) return at + "needs exactly one of jt_packed and tq2_packed";
+            if (jh ? !L.has(proj, kJhScales) : (!L.has(proj, kJtScale) || !L.has(proj, kJtSu)))
+                return at + "scale or sign tensor missing";
+            if (L.has(proj, kJtOcol) != L.has(proj, kJtWout) || L.t[proj][kJtOcol].width != L.t[proj][kJtWout].width)
+                return at + "jt_ocol and jt_wout must come together with the same outlier count";
+        }
+        if (L.t[kProjGate][kJtPacked].width != L.t[kProjUp][kJtPacked].width)
+            return "layer " + std::to_string(i) + ": gate_proj and up_proj must use the same rate";
+        if (const std::string bad = check_janght_gate_up(L, i); !bad.empty()) return bad;
+        if (!drop_unused_outliers(L)) return "layer " + std::to_string(i) + ": cannot read jt_ocol";
+    }
+    return {};
+}
+
+static PackLayout build_layout(int rank, int world, bool has_dfly2, const JanghtLayers& janght) {
     PackLayout L;
     L.rank = rank;
     L.world = world;
@@ -435,6 +564,20 @@ static PackLayout build_layout(int rank, int world, bool has_dfly2) {
             L.add(p + "moe.sh_gu_w", kDtypeBF16, {2 * inter_loc, kHidden}, 4096);
             L.add(p + "moe.sh_dn_w", kDtypeBF16, {kHidden, inter_loc}, 4096);
             L.add(p + "moe.combine_norm", kDtypeBF16, {kHidden});
+
+            if (janght[i].present) {
+                for (int proj = 0; proj < 3; ++proj)
+                    for (int f = 0; f < kJanghtFields; ++f) {
+                        if (!janght[i].has(proj, f) || janght_pack_proj(proj, f) != proj) continue;
+                        const JanghtSlice s = janght_slice(proj, f, janght[i].t[proj][f].width, world);
+                        std::vector<uint32_t> shape;
+                        if (janght_has_expert_dim(f)) shape.push_back(kNumRoutedExperts);
+                        shape.push_back(s.dst_shape[0]);
+                        if (s.dst_shape[1]) shape.push_back(s.dst_shape[1]);
+                        L.add(janght_pack_name(i, proj, f), kJanghtFieldInfo[f].pack_dtype, shape, 4096);
+                    }
+                continue;
+            }
 
             L.add(p + "moe.exp_gu_w", kDtypeU8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 2}, 4096);
             L.add(p + "moe.exp_gu_s", kDtypeFP8, {kNumRoutedExperts, 2 * inter_loc, kLatentDim / 16}, 4096);
@@ -599,6 +742,42 @@ static bool write_kv_b_split(
     return true;
 }
 
+// Splits one JANGHT expert tensor across the ranks, one expert at a time
+static bool write_janght_tensor(
+    const std::vector<int>& fds, const std::vector<PackLayout>& layouts,
+    int layer, int proj, int field, const JanghtTensor& t)
+{
+    const int W = static_cast<int>(fds.size());
+    const JanghtSlice s = janght_slice(proj, field, t.width, W);
+    const std::string dst_name = janght_pack_name(layer, proj, field);
+    const uint64_t n_exp = janght_has_expert_dim(field) ? kNumRoutedExperts : 1;
+    std::vector<uint8_t> src, dst(s.dst_bytes);
+    const int fd = ::open(t.file.c_str(), O_RDONLY);
+    bool ok = fd >= 0;
+    for (uint64_t e = 0; ok && e < n_exp; ++e) {
+        ok = read_janght_expert(fd, t, e, src, s.src_bytes);
+        for (int r = 0; ok && r < W; ++r) {
+            janght_split(proj, field, t.width, r, W, src.data(), dst.data());
+            ok = pwrite_exact(fds[r], dst.data(), dst.size(), layouts[r].off_of(dst_name) + e * s.dst_bytes);
+        }
+    }
+    if (fd >= 0) ::close(fd);
+    return ok;
+}
+
+static std::vector<std::string> list_safetensors(const std::string& dir) {
+    std::vector<std::string> files;
+    if (DIR* d = ::opendir(dir.c_str())) {
+        while (const dirent* de = ::readdir(d)) {
+            const std::string n = de->d_name;
+            if (n.size() > 12 && n.compare(n.size() - 12, 12, ".safetensors") == 0) files.push_back(dir + "/" + n);
+        }
+        ::closedir(d);
+    }
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
 static bool extract_engram_stream(
     int src_fd, uint64_t src_off, uint64_t nbytes, const std::string& dst_path)
 {
@@ -619,7 +798,8 @@ static bool extract_engram_stream(
 
 static void usage(const char* prog) {
     std::fprintf(stderr,
-        "Usage: %s --model <hf_dir> --out <out_dir> --tp <1|2|4> [--threads 8] [--skip-engram] [--engram-dir <dir>]\n",
+        "Usage: %s --model <hf_dir> --out <out_dir> --tp <1|2|4> [--threads 8] [--skip-engram] [--engram-dir <dir>]\n"
+        "          [--experts <dir>]   JANGHT expert tensors that replace the NVFP4 experts of the layers they cover\n",
         prog);
 }
 
@@ -629,6 +809,7 @@ int main(int argc, char** argv) {
     std::string model_dir;
     std::string out_dir;
     std::string engram_dir;
+    std::string experts_dir;
     int tp = 4;
     int threads = 8;
     bool skip_engram = false;
@@ -638,6 +819,7 @@ int main(int argc, char** argv) {
         if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_dir = argv[++i];
         else if (a == "--engram-dir" && i + 1 < argc) engram_dir = argv[++i];
+        else if (a == "--experts" && i + 1 < argc) experts_dir = argv[++i];
         else if (a == "--tp" && i + 1 < argc) tp = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
         else if (a == "--skip-engram") skip_engram = true;
@@ -676,10 +858,47 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[hy41_pack] Model: %s | TP=%d | DFly2.1=%s | threads=%d | skip_engram=%d\n",
                  model_dir.c_str(), tp, has_dfly2 ? "YES" : "NO", threads, skip_engram ? 1 : 0);
 
+    // JANGHT experts: from --experts, else from the model itself when it carries them
+    JanghtLayers janght;
+    int janght_layers = 0;
+    {
+        std::vector<std::string> files;
+        if (!experts_dir.empty()) {
+            files = list_safetensors(experts_dir);
+        } else {
+            for (const auto& kv : weight_map) {
+                int l = 0, pr = 0, f = 0;
+                if (parse_janght_name(kv.first, l, pr, f)) files.push_back(model_dir + "/" + kv.second);
+            }
+            std::sort(files.begin(), files.end());
+            files.erase(std::unique(files.begin(), files.end()), files.end());
+        }
+        std::string bad = scan_janght(files, janght, janght_layers);
+        if (bad.empty() && !experts_dir.empty() && janght_layers == 0) bad = "no JANGHT expert tensors in " + experts_dir;
+        // A layer without JANGHT needs all of its NVFP4 experts; the pack would otherwise hold silent zeros
+        for (int i = 1; bad.empty() && i < kNumLayers; ++i) {
+            if (janght[i].present) continue;
+            for (int e = 0; bad.empty() && e < kNumRoutedExperts; ++e)
+                for (const char* pr : kJanghtProjName) {
+                    const std::string n = "model.layers." + std::to_string(i) + ".mlp.experts." + std::to_string(e) + "." + pr + ".weight_packed";
+                    if (!weight_map.count(n)) { bad = "layer " + std::to_string(i) + " has neither JANGHT nor NVFP4 experts (" + n + ")"; break; }
+                }
+        }
+        if (!bad.empty()) {
+            std::fprintf(stderr, "[hy41_pack] ERROR: %s\n", bad.c_str());
+            return 1;
+        }
+        if (janght_layers) std::fprintf(stderr, "[hy41_pack] JANGHT experts: %d of %d layers\n", janght_layers, kNumLayers - 1);
+    }
+
     // Group tensors by shard file
     std::unordered_map<std::string, std::vector<std::string>> shard_tensors;
     for (const auto& kv : weight_map) {
         if (kv.first.rfind("vit.", 0) == 0) continue; // Vision tower skipped for LLM pack
+        if (const size_t pe = kv.first.find(".mlp.experts."); pe != std::string::npos && kv.first.rfind("model.layers.", 0) == 0) {
+            const int l = std::atoi(kv.first.c_str() + 13);
+            if (l > 0 && l < kNumLayers && janght[l].present) continue; // NVFP4 experts replaced, JANGHT written below
+        }
         shard_tensors[kv.second].push_back(kv.first);
     }
     std::vector<std::string> shards;
@@ -692,7 +911,7 @@ int main(int argc, char** argv) {
     std::vector<PackLayout> layouts(tp);
     std::vector<int> out_fds(tp, -1);
     for (int r = 0; r < tp; ++r) {
-        layouts[r] = build_layout(r, tp, has_dfly2);
+        layouts[r] = build_layout(r, tp, has_dfly2, janght);
         std::string ppath = out_dir + "/rank" + std::to_string(r) + ".hy41";
         out_fds[r] = ::open(ppath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         if (out_fds[r] < 0) {
@@ -705,7 +924,7 @@ int main(int argc, char** argv) {
         }
         PackHeader hdr{};
         hdr.magic            = kPackMagic;
-        hdr.version          = kPackVersion;
+        hdr.version          = janght_layers ? kPackVersionJanght : kPackVersion;
         hdr.tp_rank          = static_cast<uint32_t>(r);
         hdr.tp_world         = static_cast<uint32_t>(tp);
         hdr.has_dfly2        = has_dfly2 ? 1u : 0u;
@@ -734,6 +953,21 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> tensors_packed{0};
     std::atomic<bool> failed{false};
     std::mutex err_mu;
+
+    std::atomic<int> next_janght{0};
+    auto janght_worker = [&]() {
+        for (int j; !failed.load() && (j = next_janght.fetch_add(1)) < kNumLayers * 3 * kJanghtFields;) {
+            const int layer = j / (3 * kJanghtFields), proj = (j / kJanghtFields) % 3, field = j % kJanghtFields;
+            if (!janght[layer].has(proj, field) || janght_pack_proj(proj, field) != proj) continue;
+            if (!write_janght_tensor(out_fds, layouts, layer, proj, field, janght[layer].t[proj][field])) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                std::fprintf(stderr, "[hy41_pack] ERROR: failed packing %s\n", janght_pack_name(layer, proj, field).c_str());
+                failed.store(true);
+                return;
+            }
+            tensors_packed.fetch_add(1);
+        }
+    };
 
     auto worker = [&]() {
         std::vector<uint8_t> raw_buf;
@@ -1091,7 +1325,7 @@ int main(int argc, char** argv) {
     };
 
     std::vector<std::thread> pool;
-    for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back(worker);
+    for (int t = 0; t < std::max(1, threads); ++t) pool.emplace_back([&]() { janght_worker(); worker(); });
     for (auto& th : pool) th.join();
     for (int fd : out_fds) if (fd >= 0) ::close(fd);
 

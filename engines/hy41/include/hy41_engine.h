@@ -216,6 +216,8 @@ private:
     struct DflyWorkspace;
     DflyWorkspace* dfly_ws_ = nullptr;
 
+    void launch_latent_moe(const LatentMoeWeights& moe, int n);
+
     // Last post-norm hidden state [3072] for DFly2.1 anchor!
     __nv_bfloat16* d_last_post_norm_ = nullptr;
 

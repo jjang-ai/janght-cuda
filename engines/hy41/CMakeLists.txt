@@ -40,6 +40,7 @@ set(HY41_CORE_SRCS
   src/kernels/hy41_bf16_gemm.cu
   src/kernels/hy41_mxfp8.cu
   src/kernels/hy41_nvfp4_moe.cu
+  src/kernels/hy41_janght_moe.cu
   src/kernels/hy41_mla_index.cu
   src/model/hy41_dfly2.cu
   src/model/hy41_engine.cu
@@ -77,6 +78,17 @@ target_link_libraries(hy41_worker PRIVATE hy41 CUDA::cudart Threads::Threads)
 add_executable(hy41_bench src/hy41_bench.cpp)
 target_link_libraries(hy41_bench PRIVATE hy41 CUDA::cudart Threads::Threads)
 
+# Word probabilities of a pack on fixed text, and the comparison of two packs
+add_executable(hy41_logprobs src/hy41_logprobs.cpp)
+target_link_libraries(hy41_logprobs PRIVATE hy41 CUDA::cudart Threads::Threads)
+
 # Zero-dependency OpenAI + Anthropic HTTP/1.1 + SSE server
 add_executable(hy41_serve src/server/hy41_server.cpp)
 target_link_libraries(hy41_serve PRIVATE hy41 CUDA::cudart Threads::Threads)
+
+# JANGHT expert kernels against a CPU FP64 oracle, plus per-layer timing next to NVFP4 (needs a GPU, no model)
+add_executable(test_janght_moe tests/test_janght_moe.cu)
+set_target_properties(test_janght_moe PROPERTIES CUDA_ARCHITECTURES "${HY41_CUDA_ARCH}")
+target_link_libraries(test_janght_moe PRIVATE hy41 CUDA::cudart Threads::Threads)
+
+add_executable(test_logprobs tests/test_logprobs.cpp)

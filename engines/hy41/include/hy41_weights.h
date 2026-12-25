@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hy41_config.h"
+#include "hy41_janght.h"
 
 #include <array>
 #include <cstddef>
@@ -129,6 +130,28 @@ struct DenseMlpWeights {
     MxFp8Weight     dn_full_mx;
 };
 
+enum class ExpertScheme : int { Nvfp4 = 0, Jangt = 1, Jangh = 2 };
+
+// One JANGHT expert projection on this rank (E = 512 experts stacked; see hy41_janght.h)
+struct ExpertProjWeights {
+    ExpertScheme scheme = ExpertScheme::Nvfp4;
+    int E = 0, N = 0, K = 0;                // experts, rows, columns on this rank
+    // JANGT
+    int bits_x2 = 0;                        // 2, 3, 4, 5, 6
+    int W = 0;                              // u32 words per row
+    int n_out = 0;                          // outlier columns per expert
+    const uint32_t* jt_packed = nullptr;    // [E, N, W]
+    const float*    jt_scale  = nullptr;    // [E, N]
+    const float*    jt_su     = nullptr;    // [K]
+    const int32_t*  jt_ocol   = nullptr;    // optional [E, O]
+    const void*     jt_wout   = nullptr;    // F16 [E, N, O]
+    const float*    jt_cs     = nullptr;    // optional [E, K]
+    // JANGH (down only)
+    int jh_bits = 0;                        // 2, 3, 4
+    const uint32_t* tq2_packed = nullptr;   // [E, N, K*bits/32]
+    const void*     tq2_scales = nullptr;   // F16 [E, N]
+};
+
 struct LatentMoeWeights {
     int inter_loc = 0;                       // 1536 / TP (768 on TP=2, 384 on TP=4)
     const uint16_t* router_w      = nullptr; // BF16 [512, 3072]
@@ -162,6 +185,10 @@ struct LatentMoeWeights {
     const uint8_t*  exp_dn_s      = nullptr;
     const float*    exp_dn_s2     = nullptr; // F32 [512] = 1.0f / down.weight_global_scale
     const float*    exp_dn_in_gs  = nullptr; // F32 [512] = down.input_global_scale
+
+    // JANGHT routed experts: set instead of the exp_* tensors above when is_janght
+    bool is_janght = false;
+    ExpertProjWeights jt_gate, jt_up, jt_down;
 };
 
 struct LayerWeights {
@@ -260,6 +287,7 @@ public:
     int vocab_off() const noexcept { return vocab_off_; }
     size_t gpu_bytes() const noexcept { return arena_bytes_ + shadow_bytes_ + dp_bytes_; }
     double load_seconds() const noexcept { return load_secs_; }
+    int janght_layers() const noexcept { return janght_layers_; }
 
     // Global trunk
     const uint16_t* embed_tokens = nullptr; // BF16 [120832, 3072]
@@ -287,6 +315,7 @@ private:
     int    vocab_loc_    = kVocab;
     int    vocab_off_    = 0;
     double load_secs_    = 0.0;
+    int    janght_layers_ = 0;
 };
 
 } // namespace hy41

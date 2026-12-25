@@ -100,9 +100,11 @@ inline constexpr int engram_index_of_layer(int layer) noexcept {
     return -1;
 }
 
-// Pack binary header (version 1, 4096-byte aligned payload for O_DIRECT)
+// Pack binary header (4096-byte aligned payload for O_DIRECT). Version 2 = at least one layer has JANGHT
+// experts (hy41_janght.h); NVFP4-only packs stay version 1, so they still load in older builds.
 inline constexpr uint64_t kPackMagic        = 0x31345948474E414AULL; // "JANGHY41"
 inline constexpr uint32_t kPackVersion      = 1u;
+inline constexpr uint32_t kPackVersionJanght = 2u;
 inline constexpr size_t   kPackAlign        = 4096ULL;
 inline constexpr uint32_t kPackMaxTensors   = 4096u;
 
@@ -112,6 +114,8 @@ enum TensorDtype : uint32_t {
     kDtypeU8    = 2, // NVFP4 packed E2M1x2 or raw bytes
     kDtypeFP8   = 3, // NVFP4 UE4M3 block-16 scales
     kDtypeI32   = 4,
+    kDtypeF16   = 5,
+    kDtypeU32   = 6, // JANGHT packed words
 };
 
 struct PackTensorDesc {

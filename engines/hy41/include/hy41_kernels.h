@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 #endif
 
+namespace hy41 { struct ExpertProjWeights; }
+
 namespace hy41::kernels {
 
 #if defined(__CUDACC__) || defined(HY41_WITH_CUDA)
@@ -651,6 +653,50 @@ void launch_nvfp4_latent_moe_prequant(
     Nvfp4MoeScratch&     sc,
     int M, int inter_loc, float swiglu_limit,
     cudaStream_t stream);
+
+// ============================================================================
+// 4b. LatentMoE with JANGHT routed experts (format: hy41_janght.h)
+// ============================================================================
+
+struct JanghtMoeScratch {
+    __nv_bfloat16* d_mid        = nullptr; // [routes, inter_loc] gate * up, routes = M_max * 16
+    __nv_bfloat16* d_slot       = nullptr; // [routes, 1536] down output of every route
+    int32_t*       d_tile_ctr   = nullptr; // [4]
+    // Exact path, up to 64 rows
+    int32_t*       d_grp_exp    = nullptr; // [1024]
+    int32_t*       d_grp_cnt    = nullptr; // [1024]
+    int32_t*       d_grp_slots  = nullptr; // [1024, 16]
+    int32_t*       d_num_grps   = nullptr; // [2]
+    __nv_bfloat16* d_x_h2       = nullptr; // [1024, 1536] FP16 rotated input
+    float*         d_x_sc       = nullptr; // [1024]
+    float*         d_x_bias     = nullptr; // [1024]
+    __nv_bfloat16* d_mid_h2     = nullptr; // [1024, inter_loc] FP16
+    float*         d_mid_sc     = nullptr; // [1024]
+    float*         d_mid_bias   = nullptr; // [1024]
+    // Prefill
+    int32_t*       d_exp_counts   = nullptr; // [512]
+    int32_t*       d_exp_offs     = nullptr; // [513]
+    int32_t*       d_sorted_slots = nullptr; // [routes]
+    int32_t*       d_inv_sorted   = nullptr; // [routes]
+    int32_t*       d_tile_meta    = nullptr; // [max_tiles, 4]
+    int32_t*       d_num_tiles    = nullptr; // [8]
+    uint8_t*       d_pf_fp4       = nullptr; // [routes, 768] E2M1
+    uint8_t*       d_pf_sc        = nullptr; // [routes, 48] UE8M0
+    uint8_t*       d_pf_mid_fp4   = nullptr; // [routes, inter_loc / 2]
+    uint8_t*       d_pf_mid_sc    = nullptr; // [routes, inter_loc / 32]
+
+    void init(int max_m, int inter_loc);
+    void destroy();
+};
+
+void launch_janght_latent_moe(
+    const __nv_bfloat16* d_latent_in, // [M, 1536]
+    const int32_t*       d_route_ids, // [M, 16]
+    const float*         d_route_w,   // [M, 16]
+    const ExpertProjWeights& gate, const ExpertProjWeights& up, const ExpertProjWeights& down,
+    __nv_bfloat16*       d_latent_out,// [M, 1536]
+    JanghtMoeScratch&    sc,
+    int M, float swiglu_limit, cudaStream_t stream);
 
 // ============================================================================
 // 5. DFly2.1 Helpers (MTP fuse012, KV/Index share gather, Logit Correction, Confidence)
