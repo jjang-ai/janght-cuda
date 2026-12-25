@@ -355,7 +355,9 @@ void moe_router_1214(
     cudaStream_t s,
     cublasLtHandle_t lt = nullptr,
     const int8_t* gate_w_i8 = nullptr,
-    const float*  gate_s_i8 = nullptr
+    const float*  gate_s_i8 = nullptr,
+    const float*  bias_first = nullptr,      // [E] bias of the row at position 0 (DS41J_GREETING_GUARD; null: gate_bias for all)
+    const int32_t* row_pos = nullptr         // [M] row positions; null: bias_first, if given, belongs to row 0
 );
 
 // Rotates the expert input on a side stream while the router runs (DS41J_PREP_AHEAD=0: off; shared-sign packs only).

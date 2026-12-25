@@ -16,6 +16,7 @@
 
 #define DS41J_WITH_CUDA 1
 #include "ds41j_draw.h"
+#include "ds41j_greeting_guard.h"
 #include "ds41j_pf.h"
 #include "ds41j_hostt.h"
 #include "ds41j_engine.h"
@@ -1356,6 +1357,18 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     ram_prefix_budget_bytes_ = static_cast<size_t>(prefix_budget_bytes());
     CUDA_CHECK(cudaStreamSynchronize(stream_));
     if (comm_.is_distributed()) {
+        // Ranks that route differently would send each other the wrong experts' work.
+        int32_t guard = greeting_guard_on() ? 1 : 0;
+        int32_t guards[comm::kMaxWorld]{};
+        const bool heard = comm_.allgather_small(&guard, guards, sizeof(int32_t));
+        for (int r = 0; r < weights_.world_size; ++r) {
+            if (heard && guards[r] == guard) continue;
+            std::fprintf(stderr, "[ds41j] rank %d: DS41J_GREETING_GUARD must be the same on every Spark. Stopping.\n", weights_.rank);
+            destroy();
+            return JANGHT_ERR_BAD_ARG;
+        }
+    }
+    if (comm_.is_distributed()) {
         // Every rank uses the smallest short-prompt cutoff, so cache reuse (and with it each prefill's rows) matches.
         int32_t mine = short_prompt_most();
         int32_t all[comm::kMaxWorld]{};
@@ -2468,7 +2481,8 @@ void Engine::forward_chunk(
                     d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                     lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + g0) : nullptr,
                     ids_loc0, wts_loc0,
-                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle);
+                    M_h_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_aux_, mws_.lt_handle,
+                    nullptr, nullptr, start_pos + g0 == 0 ? lw.gate_bias_first : nullptr);
                 if (ce_ffn_fp4_ag) {
                     kernels::mxfp4_quant_linear_raw(
                         d_emb_,
@@ -3494,7 +3508,8 @@ void Engine::forward_chunk(
                 d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, d_mask_ptr ? (d_mask_ptr + my_row0) : nullptr,
                 ids_loc, wts_loc,
-                M_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, start_pos + my_row0 == 0 ? lw.gate_bias_first : nullptr);
             t_acc(p_rtr);
 
             t_start();
@@ -3535,7 +3550,8 @@ void Engine::forward_chunk(
                 d_emb_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M_cur_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_cur_loc, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, (pos_cur == 0 && weights_.rank == 0) ? lw.gate_bias_first : nullptr);  // rank 0 holds the first block
             t_acc(p_rtr);
 
             t_start();
@@ -3630,7 +3646,8 @@ void Engine::forward_chunk(
                 d_x_norm_, static_cast<const __nv_bfloat16*>(lw.gate_weight),
                 lw.gate_bias, lw.gate_bias_vl, d_mask_cur,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
-                M_cur, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle);
+                M_cur, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
+                nullptr, nullptr, pos_cur == 0 ? lw.gate_bias_first : nullptr);
             t_acc(p_rtr);
         }
 
@@ -4357,7 +4374,7 @@ void Engine::forward_batch_meta(
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
-                lw.gate_w_i8, lw.gate_s_i8);
+                lw.gate_w_i8, lw.gate_s_i8, lw.gate_bias_first, d_row_meta_->pos);
             kernels::janght_moe_routed_forward(
                 moe_ws_, d_x_norm_, moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 lw.exp_gate, lw.exp_up, lw.exp_down,
@@ -4371,7 +4388,7 @@ void Engine::forward_batch_meta(
                 lw.gate_bias, lw.gate_bias_vl, nullptr,
                 moe_ws_.d_topk_ids, moe_ws_.d_topk_wts,
                 M, kNumRoutedExperts, kTopK, kRoutedScale, stream_, mws_.lt_handle,
-                lw.gate_w_i8, lw.gate_s_i8);
+                lw.gate_w_i8, lw.gate_s_i8, lw.gate_bias_first, d_row_meta_->pos);
             pm1(pm_rtr);
             pm0();
             kernels::mxfp8_dual_swiglu(mws_, d_x_norm_, lw.shared_w1, lw.shared_w3,

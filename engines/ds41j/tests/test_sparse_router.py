@@ -6,7 +6,7 @@ import tempfile
 cu = (Path(__file__).resolve().parents[1] / "src/kernels/ds41j_janght_moe.cu").read_text()
 start = cu.index("__device__ __forceinline__ float sqrt_softplus")
 score = cu[start:cu.index("// High-occupancy", start)]
-selectors = cu[cu.index("// Ultra-fast ZERO-STACK 4-warp"):cu.index("// Per-device thread-safe router scratch")]
+selectors = cu[cu.index("// DS41J_GREETING_GUARD: bias_first"):cu.index("// Per-device thread-safe router scratch")]
 # The Spark kernel picks its winners inline after the matrix product, so lift that block out.
 spark = (Path(__file__).resolve().parents[1] / "src/kernels/ds41j_spark_i4.cu").read_text()
 start = spark.index("__device__ __forceinline__ int32_t spark_ld_cg_i32")
@@ -99,6 +99,31 @@ int main() {
             count++;
             if(!ok) {bad++;printf("bad E=%d threads=%d eligible=%d first=%d last=%d\n",E,threads,n,ids[0],ids[K-1]);}
         }
+    }
+    // Greeting guard: the row at position 0 keeps the untouched bias, every other row gets the closed one.
+    for (int threads : {32,128,256}) for (int pos : {-1,0,7}) for (bool on : {true,false}) {
+        const int E=384, K=6;
+        std::vector<float> x(E,1.f), closed(E,0.f), open(E,0.f);
+        for(int j=0;j<K;j++) open[100+j]=closed[100+j]=5.f;
+        open[355]=9.f; closed[355]=-10000.f;
+        int ids[6]={}; float weights[6]={}; const int32_t at=pos;
+        pthread_barrier_init(&sync_point,nullptr,threads);
+        std::vector<std::thread> ts;
+        for(int i=0;i<threads;i++) ts.emplace_back([&,i]{
+            threadIdx.x=i;
+            const float* first = on ? open.data() : nullptr;
+            const int32_t* row_pos = pos<0 ? nullptr : &at;
+            #define ROW x.data(),closed.data(),nullptr,nullptr,ids,weights,1,E,K,1.f
+            if(threads==32) k_moe_router_topk_from_logits(ROW,first,row_pos);
+            if(threads==128) k_moe_router_topk_fast(ROW,1,nullptr,nullptr,first,row_pos);
+            if(threads==256) k_moe_router_topk_coop(ROW,first,row_pos);
+        });
+        for(auto& t:ts)t.join();
+        pthread_barrier_destroy(&sync_point);
+        const bool want = on && pos<=0;
+        const bool got = std::find(ids,ids+K,355)!=ids+K;
+        count++;
+        if(got!=want) {bad++;printf("bad guard threads=%d pos=%d on=%d\n",threads,pos,on);}
     }
     printf("%d/%d router cases failed\n",bad,count);
     return bad!=0;

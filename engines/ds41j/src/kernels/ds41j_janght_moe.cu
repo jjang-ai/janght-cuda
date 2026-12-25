@@ -571,6 +571,12 @@ __global__ void __launch_bounds__(NW * 32, 4) k_moe_router_gemv_mr(
     }
 }
 
+// DS41J_GREETING_GUARD: bias_first is the untouched bias for the row that holds position 0. With row_pos, that is any row at
+// position 0; without it, the caller passes bias_first only when its first row is position 0.
+__device__ __forceinline__ bool first_token_row(const float* bias_first, const int32_t* row_pos, int m) {
+    return bias_first != nullptr && (row_pos != nullptr ? row_pos[m] == 0 : m == 0);
+}
+
 // Ultra-fast ZERO-STACK 4-warp (128 threads x 3 scalar regs = 384 experts) exact 1214 Router Top-K!
 // 0 bytes stack frame, 0 s_sc/s_sel SMEM arrays, 6 barriers total (~2 us vs 12 us stack-spilling 1-warp!)
 __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
@@ -582,7 +588,8 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
     float* __restrict__ out_wts,                  // [M, topk]
     int M, int E, int topk, float routed_scale, int sk_splits = 1,
     const float* __restrict__ gate_s_i8 = nullptr,
-    const float* __restrict__ x_s_i8 = nullptr
+    const float* __restrict__ x_s_i8 = nullptr,
+    const float* __restrict__ bias_first = nullptr, const int32_t* __restrict__ row_pos = nullptr
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -591,7 +598,7 @@ __global__ void __launch_bounds__(128, 8) k_moe_router_topk_fast(
     const int lane = tid & 31;
 
     const bool use_vl = (row_image_mask != nullptr && bias_vl != nullptr && row_image_mask[m] != 0u);
-    const float* active_bias = use_vl ? bias_vl : bias;
+    const float* active_bias = use_vl ? bias_vl : (first_token_row(bias_first, row_pos, m) ? bias_first : bias);
     const size_t stride_sk = static_cast<size_t>(M) * E;
     const float* lrow = logits + static_cast<size_t>(m) * E;
     const int32_t* irow = reinterpret_cast<const int32_t*>(logits) + static_cast<size_t>(m) * E;
@@ -706,7 +713,8 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
     const uint8_t* __restrict__ row_image_mask,   // [M] nullable
     int32_t* __restrict__ out_ids,                // [M, topk]
     float* __restrict__ out_wts,                  // [M, topk]
-    int M, int E, int topk, float routed_scale
+    int M, int E, int topk, float routed_scale,
+    const float* __restrict__ bias_first = nullptr, const int32_t* __restrict__ row_pos = nullptr
 ) {
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -715,7 +723,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_from_logits(
     if (m >= M) return;
 
     const bool use_vl = (row_image_mask != nullptr && bias_vl != nullptr && row_image_mask[m] != 0u);
-    const float* active_bias = use_vl ? bias_vl : bias;
+    const float* active_bias = use_vl ? bias_vl : (first_token_row(bias_first, row_pos, m) ? bias_first : bias);
     const float* lrow = logits + static_cast<size_t>(m) * E;
 
     constexpr int kPerLane = 12; // 12 * 32 = 384 == E!
@@ -800,7 +808,8 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
     const uint8_t* __restrict__ row_image_mask,   // optional [M]
     int32_t* __restrict__ out_ids,                // [M, topk]
     float* __restrict__ out_wts,                  // [M, topk]
-    int M, int E, int topk, float routed_scale
+    int M, int E, int topk, float routed_scale,
+    const float* __restrict__ bias_first = nullptr, const int32_t* __restrict__ row_pos = nullptr
 ) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -809,7 +818,7 @@ __global__ void __launch_bounds__(256, 4) k_moe_router_topk_coop(
     const int lane = tid & 31;
 
     const bool is_vl = (row_image_mask != nullptr && gate_bias_vl != nullptr && row_image_mask[m] != 0);
-    const float* active_bias = is_vl ? gate_bias_vl : gate_bias;
+    const float* active_bias = is_vl ? gate_bias_vl : (first_token_row(bias_first, row_pos, m) ? bias_first : gate_bias);
     const float* lrow = logits + static_cast<size_t>(m) * E;
 
     __shared__ float   s_sc[384];
@@ -11587,7 +11596,9 @@ void moe_router_1214(
     cudaStream_t s,
     cublasLtHandle_t lt,
     const int8_t* gate_w_i8,
-    const float*  gate_s_i8
+    const float*  gate_s_i8,
+    const float*  bias_first,
+    const int32_t* row_pos
 ) {
     if (M <= 0) return;
     const bool try_spark_sk4 = (exact_batch_mode() && M <= kMaxVerifyRows && E <= 384 && gate_w_i8 != nullptr && gate_s_i8 != nullptr && ((E & 7) == 0));
@@ -11637,15 +11648,15 @@ void moe_router_1214(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
             out_ids, out_wts, M, E, topk, routed_scale, sk_splits,
             i32_sk ? gate_s_i8 : nullptr,
-            i32_sk ? d_rtr_xs  : nullptr);
+            i32_sk ? d_rtr_xs  : nullptr, bias_first, row_pos);
     } else if (E <= 384 && topk <= 8) {
         k_moe_router_topk_from_logits<<<(M + 7) / 8, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
-            out_ids, out_wts, M, E, topk, routed_scale);
+            out_ids, out_wts, M, E, topk, routed_scale, bias_first, row_pos);
     } else {
         k_moe_router_topk_coop<<<M, 256, 0, s>>>(
             d_logits, gate_bias, gate_bias_vl, row_image_mask,
-            out_ids, out_wts, M, E, topk, routed_scale);
+            out_ids, out_wts, M, E, topk, routed_scale, bias_first, row_pos);
     }
 }
 

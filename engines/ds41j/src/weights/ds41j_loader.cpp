@@ -15,6 +15,7 @@
 // ============================================================================
 
 #define DS41J_WITH_CUDA 1
+#include "ds41j_greeting_guard.h"
 #include "ds41j_pack.h"
 #include "ds41j_config.h"
 #include "ds41j_kernels.h"
@@ -61,6 +62,7 @@ void LoadedRankWeights::destroy() {
     if (device_id >= 0) {
         cudaSetDevice(device_id);
     }
+    if (d_guard_bias) { cudaFree(d_guard_bias); d_guard_bias = nullptr; }
     if (d_nvfp4_slab) { cudaFree(d_nvfp4_slab); d_nvfp4_slab = nullptr; d_nvfp4_bytes = 0; }
     if (d_int4_slab)  { cudaFree(d_int4_slab);  d_int4_slab = nullptr;  d_int4_bytes = 0; }
     if (d_swz_scales) { cudaFree(d_swz_scales); d_swz_scales = nullptr; d_swz_bytes = 0; }
@@ -720,6 +722,31 @@ bool LoadedRankWeights::load_from_pack(
         vision.image_newline = ptr_of("image_newline");
         vision.image_end     = ptr_of("image_end");
         vision.valid = (vision.patch_w != nullptr && vision.aligner_w1.valid());
+    }
+
+    if (greeting_guard_on()) {
+        static_assert(kNumLayers == kGreetingGuardLayers && kNumRoutedExperts == kGreetingGuardExperts);
+        constexpr size_t E = kGreetingGuardExperts;
+        if (cudaMalloc(&d_guard_bias, kNumLayers * E * sizeof(float)) != cudaSuccess) {
+            destroy();
+            if (err) *err = "cudaMalloc failed for DS41J_GREETING_GUARD";
+            return false;
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        int guarded = 0;
+        for (int l = 0; l < kNumLayers; ++l) {
+            auto& lw = layers[l];
+            float was[E], now[E];
+            if (lw.gate_bias == nullptr) continue;
+            CUDA_CHECK(cudaMemcpy(was, lw.gate_bias, sizeof(was), cudaMemcpyDefault));
+            if (!greeting_guard_bias(l, was, now)) continue;
+            float* dst = d_guard_bias + static_cast<size_t>(l) * E;
+            CUDA_CHECK(cudaMemcpy(dst, now, sizeof(now), cudaMemcpyHostToDevice));
+            lw.gate_bias_first = lw.gate_bias;
+            lw.gate_bias       = dst;
+            ++guarded;
+        }
+        std::fprintf(stderr, "[ds41j_loader] Rank %d/%d: greeting guard on, %d layers\n", rank, world_size, guarded);
     }
 
     // Pre-swizzle all MXFP8 scales on GPU into Blackwell cuBLASLt 128x4 layout!

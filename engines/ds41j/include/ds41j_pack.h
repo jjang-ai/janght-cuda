@@ -197,6 +197,7 @@ struct LayerWeights {
     const int8_t* gate_w_i8    = nullptr;   // Optional Spark UMA INT8 [384, 5120] TC shadow
     const float*  gate_s_i8    = nullptr;   // [384] F32 per-row scales
     const float*  gate_bias    = nullptr;   // F32 [384]
+    const float*  gate_bias_first = nullptr; // F32 [384] untouched bias for position 0 (DS41J_GREETING_GUARD, guarded layers only)
     const float* gate_bias_vl = nullptr;    // F32 [384]
     MxFp8Linear shared_w1;                  // [2304/TP, 5120]
     MxFp8Linear shared_w3;                  // [2304/TP, 5120]
@@ -282,6 +283,7 @@ struct LoadedRankWeights {
     size_t   d_swz_bytes = 0;
     uint8_t* d_int4_slab = nullptr;         // Optional Spark UMA INT4/INT8 decode shadow slab (nullptr on RTX PRO)
     size_t   d_int4_bytes = 0;
+    float*   d_guard_bias = nullptr;        // Router biases of DS41J_GREETING_GUARD (nullptr when off)
     uint8_t* d_nvfp4_slab = nullptr;        // Optional Spark UMA NVFP4 prefill dense shadow slab (nullptr on RTX PRO)
     size_t   d_nvfp4_bytes = 0;
     bool     is_uma = false;                // true on unified-memory GPUs (DGX Spark GB10)
