@@ -11,7 +11,7 @@
 //  - properties, required (64-bit required_mask / seen_mask),
 //    additionalProperties (false, true, or subschema)
 //  - enum (exact string / scalar literals), const
-//  - items
+//  - items, minItems, maxItems
 //  - anyOf, oneOf
 //  - $defs / definitions + local $ref (#/$defs/... or #/definitions/...)
 //  - Plain json_object mode (any valid JSON object)
@@ -434,6 +434,9 @@ struct SchemaNode {
 
     // For Array
     uint32_t items_node = 0;
+    uint64_t min_items  = 0;
+    uint64_t max_items  = UINT64_MAX;
+    uint64_t counted_items() const noexcept { return max_items != UINT64_MAX ? max_items : min_items; } // more need not be told apart
 
     // For Object
     std::vector<ObjectPropSpec> properties;
@@ -696,6 +699,17 @@ private:
             SchemaNode n;
             n.kind = NodeKind::Array;
             n.items_node = item_id;
+            auto limit = [&](const char* key, uint64_t def) {
+                const JsonValue* v = schema.find(key);
+                const double d = !v ? -1.0 : v->type == JsonValue::Type::Int ? static_cast<double>(v->int_val) : v->type == JsonValue::Type::Double ? v->double_val : -1.0;
+                return d >= 0.0 && d < 1e15 ? static_cast<uint64_t>(d) : def;
+            };
+            n.min_items = limit("minItems", 0);
+            n.max_items = limit("maxItems", UINT64_MAX);
+            if (n.min_items > n.max_items) {
+                if (err) *err = "minItems is larger than maxItems";
+                return false;
+            }
             out_id = add_node(std::move(n));
             return true;
         }
@@ -877,7 +891,7 @@ private:
         if (schema.find("properties") || schema.find("required") || schema.find("additionalProperties")) {
             return compile_single_type("object", schema, root, ref_cache, depth, out_id, err);
         }
-        if (schema.find("items")) {
+        if (schema.find("items") || schema.find("minItems") || schema.find("maxItems")) {
             return compile_single_type("array", schema, root, ref_cache, depth, out_id, err);
         }
 
@@ -933,7 +947,7 @@ struct Frame {
     uint8_t  utf8_rem      = 0;
     int16_t  active_prop   = -1;
     int32_t  key_trie_node = 0; // also used for LiteralSet trie node
-    uint64_t seen_mask     = 0;
+    uint64_t seen_mask     = 0; // Object: properties so far. Array: number of items so far, up to counted_items()
 
     bool operator==(const Frame& o) const noexcept {
         return node_id == o.node_id &&
@@ -1322,19 +1336,25 @@ private:
                 }
                 if (f.substate == kSubArrAfterOpen) {
                     if (detail::is_json_ws(b)) { out.push_back(std::move(th)); return; }
-                    if (b == ']') { th.frames.pop_back(); out.push_back(std::move(th)); return; }
+                    if (b == ']') {
+                        if (nd.min_items == 0) { th.frames.pop_back(); out.push_back(std::move(th)); }
+                        return;
+                    }
+                    if (nd.max_items == 0) return;
+                    if (f.seen_mask < nd.counted_items()) ++f.seen_mask;
                     f.substate = kSubArrAfterItem;
                     push_expand_and_dispatch(schema, th, nd.items_node, b, out, rec_depth);
                     return;
                 }
                 if (f.substate == kSubArrAfterItem) {
                     if (detail::is_json_ws(b)) { out.push_back(std::move(th)); return; }
-                    if (b == ',') { f.substate = kSubArrExpectItem; out.push_back(std::move(th)); return; }
-                    if (b == ']') { th.frames.pop_back(); out.push_back(std::move(th)); return; }
+                    if (b == ',' && f.seen_mask < nd.max_items) { f.substate = kSubArrExpectItem; out.push_back(std::move(th)); return; }
+                    if (b == ']' && f.seen_mask >= nd.min_items) { th.frames.pop_back(); out.push_back(std::move(th)); return; }
                     return;
                 }
                 if (f.substate == kSubArrExpectItem) {
                     if (detail::is_json_ws(b)) { out.push_back(std::move(th)); return; }
+                    if (f.seen_mask < nd.counted_items()) ++f.seen_mask;
                     f.substate = kSubArrAfterItem;
                     push_expand_and_dispatch(schema, th, nd.items_node, b, out, rec_depth);
                     return;
