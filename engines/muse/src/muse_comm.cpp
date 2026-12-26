@@ -134,6 +134,16 @@ static bool recv_exact(int fd, void* buf, size_t n) {
     return true;
 }
 
+// A peer process that exits closes its control socket. RDMA alone does not show that to a rank waiting to receive.
+// poll() sees the close even behind a command that nobody has read yet; reading ahead would not.
+static bool ctrl_closed(const int* fds, int n) {
+    for (int i = 0; i < n; ++i) {
+        struct pollfd p{fds[i], POLLRDHUP, 0};  // a negative fd is skipped
+        if (::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR))) return true;
+    }
+    return false;
+}
+
 static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port, std::string* err) {
     int sock = -1;
     if (rank == 0) {
@@ -444,6 +454,8 @@ struct Rail {
     int gid_idx = 0;
     uint32_t max_inline = 256, send_cnt = 0;
     int pending_send_cqe = 0, avail_recv_cqe = 0, posted_recvs = 0;
+    const int* ctrl_fd = nullptr;
+    uint32_t idle_polls = 0;
 
     bool init_local(const std::string& name, void* h_send[kRoceSlots], void* h_recv[kRoceSlots], size_t buf_bytes,
                     void* h_small_send[kSmallSlots], void* h_small_recv[kSmallSlots], int req_gid, int rank) {
@@ -541,6 +553,7 @@ struct Rail {
         struct ibv_wc wc[16];
         int n = ibv_poll_cq(cq, 16, wc);
         if (n < 0) return false;
+        if (n == 0 && (++idle_polls & 0xFFFFu) == 0u && ctrl_fd && ctrl_closed(ctrl_fd, 1)) return false;
         for (int i = 0; i < n; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) return false;
             if (wc[i].wr_id == 0x1000ULL) { if (pending_send_cqe > 0) --pending_send_cqe; }
@@ -658,6 +671,8 @@ struct Tp4Rail {
     int gid_idx = 0;
     uint32_t max_inline = 256, send_cnt = 0;
     int pending_send_cqe = 0, avail_recv_hop[4]{0, 0, 0, 0}, posted_recvs = 0;
+    const int* ctrl_fds = nullptr;
+    uint32_t idle_polls = 0;
 
     struct ibv_mr* mr_of(Tp4BufKind kind, int slot) const noexcept {
         switch (kind) {
@@ -782,6 +797,7 @@ struct Tp4Rail {
         struct ibv_wc wc[16];
         int n = ibv_poll_cq(cq, 16, wc);
         if (n < 0) return false;
+        if (n == 0 && (++idle_polls & 0xFFFFu) == 0u && ctrl_fds && ctrl_closed(ctrl_fds, kMaxWorld)) return false;
         for (int i = 0; i < n; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) {
                 std::fprintf(stderr, "[muse_comm tp4] RDMA WC error %d on %s\n", (int)wc[i].status, dev_name.c_str());
@@ -946,6 +962,11 @@ struct DirectComm::Impl {
     int     tp4_cw_n  = 0;
     int     tp4_ccw_n = 0;
     void*   tp4_recv_ptrs[kTp4Slots][kTp4Peers]{};
+    Impl() {
+        for (auto& r : rails)     r.ctrl_fd  = &tcp_fd;
+        for (auto& r : cw_rails)  r.ctrl_fds = tp4_fds;
+        for (auto& r : ccw_rails) r.ctrl_fds = tp4_fds;
+    }
     size_t  tp4_buf_bytes = 0;
     uint64_t tp4_tr_seq = 0;
     int     tp4_last_tr_slot = -1;
@@ -1119,8 +1140,11 @@ struct DirectComm::Impl {
         if (!tp4_post_dir_tr(cw_rails,  tp4_cw_n,  Tp4BufKind::SendCw, slot, 0, slot, kPeerCcw, 0, nbytes, 0, tag) ||
             !tp4_post_dir_tr(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, nbytes, 0, tag)) return false;
 
+        uint32_t spins = 0;
+        auto peer_gone = [&]() { return (++spins & 0xFFFFFu) == 0u && ctrl_closed(tp4_fds, kMaxWorld); };
         bool got_ccw = false, got_cw = false;
         while (!got_ccw || !got_cw) {
+            if (peer_gone()) return false;
             if (!got_ccw && tp4_tr_ready(slot, kPeerCcw, n_h1_ccw, 0, tag)) {
                 got_ccw = true;
                 dma_fence();
@@ -1135,6 +1159,7 @@ struct DirectComm::Impl {
         }
         while (!tp4_tr_ready(slot, kPeerOpp, n_h2_s0, 0, tag) ||
                (s1 > 0ULL && !tp4_tr_ready(slot, kPeerOpp, n_h2_s1, 1, tag))) {
+            if (peer_gone()) return false;
             cpu_relax();
         }
         return true;
@@ -1744,6 +1769,13 @@ void DirectComm::destroy() {
     world_size_ = 1;
 }
 
+bool DirectComm::alive() const {
+    if (world_size_ <= 1) return true;
+    if (!impl_) return false;
+    if (h_ring_ctrl_ && __atomic_load_n(&static_cast<const CommRingCtrl*>(h_ring_ctrl_)->fault, __ATOMIC_ACQUIRE) != 0u) return false;
+    return !ctrl_closed(&impl_->tcp_fd, 1) && !ctrl_closed(impl_->tp4_fds, kMaxWorld);
+}
+
 bool DirectComm::ring_wait_idle() {
     if (!ring_active_ || !h_ring_ctrl_) return true;
     auto* ctrl = static_cast<CommRingCtrl*>(h_ring_ctrl_);
@@ -1955,8 +1987,9 @@ bool DirectComm::recv_op(uint32_t* op) {
 bool DirectComm::bcast_step(void* buf, size_t nbytes) {
     if (!mbox_on() || nbytes > kMboxPayload) return bcast_ctrl(buf, nbytes);
     if (rank_ == 0) return mbox_send(buf, nbytes);
-    for (;;) {
+    for (uint32_t n = 1;; ++n) {
         if (mbox_take(buf, nbytes)) return true;
+        if ((n & 0xFFFFFu) == 0u && !alive()) return false;
         cpu_relax();
     }
 }

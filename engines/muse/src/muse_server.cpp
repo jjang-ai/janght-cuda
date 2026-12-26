@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
 
         if (req.rfind("GET /health", 0) == 0) {
             std::ostringstream os;
-            os << "{\"status\":\"ok\",\"engine\":\"musej\""
+            os << "{\"status\":\"" << (eng.healthy() ? "ok" : "error") << "\",\"engine\":\"musej\""
                << ",\"model\":\"" << json_escape(model_name) << "\""
                << ",\"quant_profile\":\"" << json_escape(eng.config().quant_profile) << "\""
                << ",\"world_size\":" << eng.world_size()

@@ -96,6 +96,7 @@ public:
     bool ring_active() const noexcept { return ring_active_; }
     bool ring_bulk_ok() const noexcept;
     void expect_close();
+    bool alive() const;  // false once a peer has left or a transfer has failed; it does not recover
 
     // Control plane (RDMA mailbox for decode steps + TCP fallback with exact sequence watermark)
     bool tcp_barrier();

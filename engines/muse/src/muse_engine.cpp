@@ -251,8 +251,9 @@ void MuseEngine::destroy() {
 void MuseEngine::clear_kv_cache() {
     cached_seq_.clear();
     dflash2_.reset_kv();
-    if (comm_.is_distributed() && opts_.rank == 0) {
-        comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+    if (comm_.is_distributed() && opts_.rank == 0 && healthy()) {
+        // A worker that missed it still has the old rows: this group can't be used again.
+        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv))) initialized_ = false;
     }
 }
 
@@ -644,7 +645,7 @@ void MuseEngine::apply_logit_mask(const std::vector<int32_t>& generated, const S
     apply_logit_mask_words(h_logit_mask_.data(), req_words);
 }
 
-void MuseEngine::sample_rows(
+bool MuseEngine::sample_rows(
     int M, const SamplingParams& params, int start_step_pos, std::vector<int32_t>& h_out_tokens, int logit_row_off)
 {
     const bool filtered = (params.temperature > 1e-6f) &&
@@ -670,7 +671,7 @@ void MuseEngine::sample_rows(
         h_out_tokens.resize(M);
         if (comm_.is_distributed()) {
             std::vector<kernels::TopKCand> all_best(static_cast<size_t>(ws) * M);
-            comm_.allgather_small(h_best, all_best.data(), static_cast<size_t>(M) * sizeof(kernels::TopKCand));
+            if (!comm_.allgather_small(h_best, all_best.data(), static_cast<size_t>(M) * sizeof(kernels::TopKCand))) return false;
             for (int r = 0; r < M; ++r) {
                 kernels::TopKCand best = all_best[r];
                 for (int rk = 1; rk < ws; ++rk) {
@@ -688,7 +689,7 @@ void MuseEngine::sample_rows(
         h_out_tokens.resize(M);
         if (comm_.is_distributed()) {
             std::vector<kernels::RowFilterPacket> all_pkts(static_cast<size_t>(ws) * M);
-            comm_.allgather_small(h_pkt, all_pkts.data(), static_cast<size_t>(M) * sizeof(kernels::RowFilterPacket));
+            if (!comm_.allgather_small(h_pkt, all_pkts.data(), static_cast<size_t>(M) * sizeof(kernels::RowFilterPacket))) return false;
             kernels::RowFilterPacket row_pkts[comm::kMaxWorld];
             for (int r = 0; r < M; ++r) {
                 for (int rk = 0; rk < ws; ++rk) row_pkts[rk] = all_pkts[static_cast<size_t>(rk) * M + r];
@@ -702,6 +703,7 @@ void MuseEngine::sample_rows(
             }
         }
     }
+    return !comm_.is_distributed() || comm_.alive();
 }
 
 void MuseEngine::promote_tree_fork(int pos, int src_row, int dst_row, bool has_taps) {
@@ -734,7 +736,7 @@ bool MuseEngine::generate(
     std::string* err)
 {
     if (!initialized_ || prompt_tokens.empty()) {
-        if (err) *err = "Engine not initialized or empty prompt";
+        if (err) *err = initialized_ ? "Empty prompt" : "The engine is not running, restart the cluster";
         return false;
     }
     for (int32_t t : prompt_tokens) {
@@ -756,6 +758,13 @@ bool MuseEngine::generate(
     res.max_tokens = params.max_tokens;
     res.prompt_tokens = static_cast<int>(prompt_tokens.size());
     const auto t_start = Clock::now();
+
+    auto lost_peer = [&]() {
+        initialized_ = false;  // also when the other Spark still answers: the two are no longer in step
+        if (err) *err = "Lost the connection to another Spark, restart the cluster";
+        return false;
+    };
+    if (comm_.is_distributed() && !comm_.alive()) return lost_peer();
 
     // 1. Exact Prefix Cache Match (both target KV and DFlash2 KV!)
     int reuse = 0;
@@ -853,7 +862,7 @@ bool MuseEngine::generate(
         SampleCmd scmd{1, 0, p_len, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
         comm_.bcast_step(&scmd, sizeof(scmd));
     }
-    sample_rows(1, params, p_len, sampled, 0);
+    if (!sample_rows(1, params, p_len, sampled, 0)) return lost_peer();
     int32_t cur_tok = sampled[0];
     if (dflash2_.active()) dflash2_.note_token(cur_tok);
 
@@ -946,7 +955,7 @@ bool MuseEngine::generate(
                 SampleCmd scmd{1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
                 comm_.bcast_step(&scmd, sizeof(scmd));
             }
-            sample_rows(1, params, pos + 1, sampled, 0);
+            if (!sample_rows(1, params, pos + 1, sampled, 0)) return lost_peer();
             controller_.observe_ar(ms_since(ta0));
 
             cached_seq_.push_back(cur_tok);
@@ -1033,7 +1042,7 @@ bool MuseEngine::generate(
             SampleCmd scmd{main_depth + 1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
             comm_.bcast_step(&scmd, sizeof(scmd));
         }
-        sample_rows(main_depth + 1, params, pos + 1, sampled, 0);
+        if (!sample_rows(main_depth + 1, params, pos + 1, sampled, 0)) return lost_peer();
 
         // Exact Lossless Acceptance Verification (0-ULP identical to Pure AR for both T=0 AND seeded T>0!)
         int accepted = 0;
@@ -1062,7 +1071,7 @@ bool MuseEngine::generate(
                         SampleCmd scmd{1, fork_node[f], pos + fork_at[f] + 2, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
                         comm_.bcast_step(&scmd, sizeof(scmd));
                     }
-                    sample_rows(1, params, pos + fork_at[f] + 2, fork_sampled, fork_node[f]);
+                    if (!sample_rows(1, params, pos + fork_at[f] + 2, fork_sampled, fork_node[f])) return lost_peer();
                     tree_extra_tok = fork_sampled[0];
                     break;
                 }
@@ -1219,7 +1228,10 @@ bool MuseEngine::run_worker_loop(std::string* err) {
             SamplingParams sp{};
             sp.temperature = scmd.temperature;
             sp.top_k = scmd.top_k; sp.top_p = scmd.top_p; sp.min_p = scmd.min_p; sp.seed = scmd.seed;
-            sample_rows(scmd.M, sp, scmd.start_step_pos, sampled, scmd.logit_row_off);
+            if (!sample_rows(scmd.M, sp, scmd.start_step_pos, sampled, scmd.logit_row_off)) {
+                if (err) *err = "lost the connection to another Spark";
+                return false;
+            }
             continue;
         }
         if (op == CtrlOp::TreePromote) {
