@@ -363,6 +363,60 @@ static void test_special_token_trie() {
 }
 
 // ============================================================================
+// TEST 1b: BPE merges, same tokens as a plain rescan & no quadratic time on one long chunk
+// ============================================================================
+static void test_bpe_long_chunk() {
+    std::printf("[Test 1b] BPE merge order & 30KB chunk...\n");
+    // Letters a..d plus random merges of pieces that exist already.
+    std::vector<std::string> pieces = {"a", "b", "c", "d"};
+    std::unordered_map<std::string, int> rank;
+    std::string merges;
+    uint32_t rng = 7;
+    auto rnd = [&](size_t n) { rng = rng * 1103515245u + 12345u; return static_cast<size_t>(rng >> 16) % n; };
+    while (rank.size() < 60) {
+        const std::string a = pieces[rnd(pieces.size())], b = pieces[rnd(pieces.size())];
+        if (a.size() + b.size() > 6 || !rank.emplace(a + ' ' + b, static_cast<int>(rank.size())).second) continue;
+        merges += (merges.empty() ? "\"" : ",\"") + a + " " + b + "\"";
+        if (std::find(pieces.begin(), pieces.end(), a + b) == pieces.end()) pieces.push_back(a + b);
+    }
+    std::string vocab;
+    for (size_t i = 0; i < pieces.size(); ++i) vocab += (i ? ",\"" : "\"") + pieces[i] + "\":" + std::to_string(i);
+    char path[] = "/tmp/glm54_bpe_tok_XXXXXX";
+    ::close(::mkstemp(path));
+    std::ofstream(path) << "{\"model\":{\"vocab\":{" << vocab << "},\"merges\":[" << merges << "]}}";
+    HfBpeTokenizer t;
+    CHECK(t.load(path), "BPE tokenizer did not load");
+    ::unlink(path);
+
+    auto text = [&](size_t n) { std::string s; while (s.size() < n) s += static_cast<char>('a' + rnd(4)); return s; };
+    for (int it = 0; it < 2000; ++it) {
+        const std::string s = text(1 + rnd(40));
+        std::vector<std::string> syms;
+        for (char c : s) syms.emplace_back(1, c);
+        for (;;) {
+            int best = 1 << 30;
+            size_t at = 0;
+            for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                const auto f = rank.find(syms[i] + ' ' + syms[i + 1]);
+                if (f != rank.end() && f->second < best) { best = f->second; at = i; }
+            }
+            if (best == 1 << 30) break;
+            syms[at] += syms[at + 1];
+            syms.erase(syms.begin() + static_cast<ptrdiff_t>(at + 1));
+        }
+        std::vector<int32_t> want;
+        for (const auto& p : syms) want.push_back(static_cast<int32_t>(std::find(pieces.begin(), pieces.end(), p) - pieces.begin()));
+        if (t.encode(s) != want) { CHECK(false, "BPE merged '%s' differently", s.c_str()); break; }
+    }
+    const std::string big = text(30000);
+    const auto t0 = std::chrono::steady_clock::now();
+    t.encode(big);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 1000.0, "encoding 30KB without a break took %.0f ms", ms);
+    std::printf("  [OK] BPE 30KB chunk=%.1fms\n", ms);
+}
+
+// ============================================================================
 // TEST 2: Exhaustive JSON Schema FSM + 256-Slot FNV-1a Bitmask LRU
 // ============================================================================
 static void test_json_schema_fsm_exhaustive() {
@@ -1082,6 +1136,7 @@ static void test_smooth_sse_pacer() {
 int main() {
     load_tokenizer();
     test_special_token_trie();
+    test_bpe_long_chunk();
     test_json_schema_fsm_exhaustive();
     test_stateful_responses_api();
     test_anthropic_messages_and_stop_sequences();

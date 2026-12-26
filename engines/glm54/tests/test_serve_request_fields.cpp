@@ -84,6 +84,22 @@ static void load_tokenizer() {
     }
     return out;
 }
+// Sends a request as it is, in pieces of `step` bytes.
+static std::string send_raw(const std::string& r, size_t step) {
+    int sv[2];
+    ::socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    std::thread th([&] { handle_client(sv[0], nullptr, tok, eng_mu, "m"); });
+    for (size_t i = 0; i < r.size(); i += step) {
+        ::send(sv[1], r.data() + i, std::min(step, r.size() - i), MSG_NOSIGNAL);
+        if (step < r.size()) ::usleep(500);
+    }
+    std::string out;
+    char buf[4096];
+    for (ssize_t n; (n = ::recv(sv[1], buf, sizeof(buf), 0)) > 0;) out.append(buf, static_cast<size_t>(n));
+    th.join();
+    ::close(sv[1]);
+    return out;
+}
 int main() {
     load_tokenizer();
     reply("ok");
@@ -98,11 +114,43 @@ int main() {
     p = prompt(R"({"messages":[{"role":"user","content":[]},{"role":"assistant","content":null},{"role":"user","content":"plain"}]})");
     CHECK(has(p, "<|user|><|assistant|><|user|>plain<|assistant|>"), "prompt was: %s", p.c_str());
 
+    // The body arrives whatever the case of the header names, and also in chunks.
+    const std::string b = R"({"messages":[{"role":"user","content":"HELLO THERE"}]})";
+    const std::string post_line = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n";
+    for (const char* name : {"Content-length", "CONTENT-LENGTH", "content-length"}) {
+        send_raw(post_line + name + ": " + std::to_string(b.size()) + "\r\n\r\n" + b, 1000);
+        CHECK(has(tok.decode(g_prompt), "<|user|>HELLO THERE<|assistant|>"), "%s: prompt was: %s", name, tok.decode(g_prompt).c_str());
+        g_prompt.clear();
+    }
+    char first[16];
+    std::snprintf(first, sizeof(first), "%zx", b.size() - 5);
+    const std::string chunks = std::string(first) + ";x=1\r\n" + b.substr(0, b.size() - 5) + "\r\n5\r\n" + b.substr(b.size() - 5) + "\r\n0\r\n";
+    for (const std::string& end : {std::string("\r\n"), std::string("Trailer: 1\r\n\r\n")}) {
+        for (size_t step : {1000, 7, 1}) {
+            send_raw(post_line + "Transfer-Encoding: chunked\r\n\r\n" + chunks + end, step);
+            CHECK(has(tok.decode(g_prompt), "<|user|>HELLO THERE<|assistant|>"), "chunks, %zu bytes at a time: prompt was: %s", step, tok.decode(g_prompt).c_str());
+            g_prompt.clear();
+        }
+    }
+    for (const char* bad : {"zz\r\n\r\n", "\r\n\r\n", "ffffffffffffffff\r\nab\r\n"}) {
+        CHECK(send_raw(post_line + "Transfer-Encoding: chunked\r\n\r\n" + bad, 1000).empty() && g_prompt.empty(), "broken chunks were answered");
+    }
+
     p = prompt(R"({"model":null,"reasoning_effort":null,"max_tokens":null,"temperature":null,"top_p":null,"repetition_penalty":null,
         "seed":null,"enable_thinking":null,"tools":null,"stream":null,"messages":[{"role":"user","content":"HELLO"}]})");
     CHECK(has(p, "<|user|>HELLO<|assistant|><think>"), "null settings lost the messages: %s", p.c_str());
     CHECK(g_sp.max_tokens == 2048 && g_sp.temperature == 0.7f && g_sp.top_p == 0.95f && g_sp.repetition_penalty == 1.0f && g_sp.seed == 42,
           "null settings are not the defaults: max_tokens=%d temperature=%g", g_sp.max_tokens, g_sp.temperature);
+
+    // The usual ways to turn thinking off or on.
+    for (const char* f : {R"("enable_thinking":false)", R"("enable_thinking":false,"reasoning_effort":"low")", R"("reasoning_effort":"none")", R"("chat_template_kwargs":{"enable_thinking":false})"}) {
+        p = prompt(std::string("{") + f + R"(,"messages":[{"role":"user","content":"HELLO"}]})");
+        CHECK(has(p, "<|assistant|><think></think>"), "%s did not turn thinking off: %s", f, p.c_str());
+    }
+    for (const char* f : {R"("reasoning_effort":"low")", R"("chat_template_kwargs":{"enable_thinking":true})", R"("chat_template_kwargs":{})", R"("chat_template_kwargs":7)"}) {
+        p = prompt(std::string("{") + f + R"(,"messages":[{"role":"user","content":"HELLO"}]})");
+        CHECK(has(p, "<|user|>HELLO<|assistant|><think>") && !has(p, "</think>"), "%s turned thinking off: %s", f, p.c_str());
+    }
 
     p = prompt(R"({"prompt":["Once"," upon"],"max_tokens":7})", "/v1/completions");
     CHECK(p == "Once upon" && g_sp.max_tokens == 7, "prompt list: '%s'", p.c_str());

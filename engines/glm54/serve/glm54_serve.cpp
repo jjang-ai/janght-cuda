@@ -39,6 +39,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -705,23 +706,35 @@ private:
         syms.reserve(chunk.size());
         for (unsigned char b : chunk) syms.push_back(byte_to_utf8_[b]);
 
-        if (!merge_rank_.empty()) {
-            while (syms.size() >= 2) {
-                int best_rank = 1 << 30;
-                size_t best_idx = syms.size();
-                for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                    auto it = merge_rank_.find(syms[i] + '\0' + syms[i + 1]);
-                    if (it != merge_rank_.end() && it->second < best_rank) {
-                        best_rank = it->second;
-                        best_idx = i;
-                    }
-                }
-                if (best_idx == syms.size()) break;
-                syms[best_idx] += syms[best_idx + 1];
-                syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_idx + 1));
-            }
+        // Merge the best-ranked pair first, leftmost on a tie. A queue of pairs keeps long chunks
+        // (a paragraph of Chinese is one chunk) from rescanning everything after each merge.
+        const int n = static_cast<int>(syms.size());
+        std::vector<int> prev(syms.size()), next(syms.size());
+        for (int k = 0; k < n; ++k) { prev[k] = k - 1; next[k] = k + 1; }
+        struct Pair { int rank, left; size_t len; }; // len: joined size, to notice that a side has changed
+        auto later = [](const Pair& a, const Pair& b) { return a.rank != b.rank ? a.rank > b.rank : a.left > b.left; };
+        std::priority_queue<Pair, std::vector<Pair>, decltype(later)> queue(later);
+        auto add_pair = [&](int k) {
+            if (k < 0 || next[k] >= n) return;
+            const auto it = merge_rank_.find(syms[k] + '\0' + syms[next[k]]);
+            if (it != merge_rank_.end()) queue.push({it->second, k, syms[k].size() + syms[next[k]].size()});
+        };
+        for (int k = 0; k + 1 < n; ++k) add_pair(k);
+        while (!queue.empty()) {
+            const Pair p = queue.top();
+            queue.pop();
+            const int k = p.left;
+            if (syms[k].empty() || next[k] >= n || syms[k].size() + syms[next[k]].size() != p.len) continue;
+            const int r = next[k];
+            syms[k] += syms[r];
+            syms[r].clear();
+            next[k] = next[r];
+            if (next[k] < n) prev[next[k]] = k;
+            add_pair(prev[k]);
+            add_pair(k);
         }
         for (const auto& sym : syms) {
+            if (sym.empty()) continue;
             auto it = piece_to_id_.find(sym);
             if (it != piece_to_id_.end()) out.push_back(it->second);
         }
@@ -1312,7 +1325,17 @@ static ParsedReq parse_openai_req(const std::string& body) {
         if (body.compare(i, 4, "null") == 0) skip_jval(body, i); // null means the default
         else if (k == "model")            parse_jstr(body, i, r.model);
         else if (k == "prompt")           parse_text(body, i, r.prompt);
-        else if (k == "reasoning_effort") parse_jstr(body, i, r.reasoning_effort);
+        else if (k == "reasoning_effort") { parse_jstr(body, i, r.reasoning_effort); if (r.reasoning_effort == "none") r.enable_thinking = false; }
+        else if (k == "chat_template_kwargs") {
+            const size_t beg = i;
+            skip_jval(body, i);
+            const std::string raw = body.substr(beg, i - beg); // the parser keeps a reference
+            json_fsm::detail::JsonValue kw;
+            json_fsm::detail::JsonParser(raw).parse(kw);
+            const auto* et = kw.find("enable_thinking");
+            if (et && et->kind == json_fsm::detail::JsonValue::kBool) r.enable_thinking = et->bval;
+            if (i == beg) ++i;
+        }
         else if (k == "stream")          { r.stream = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "enable_thinking") { r.enable_thinking = (body.compare(i, 4, "true") == 0); skip_jval(body, i); }
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
@@ -2091,11 +2114,42 @@ static std::string build_responses_json(
     return oss.str();
 }
 
+// A header's value, whatever the case of its name. `hdrs` starts with the request line.
+static std::string header_value(const std::string& hdrs, const std::string& name) {
+    for (size_t p = hdrs.find("\r\n"); p != std::string::npos; p = hdrs.find("\r\n", p)) {
+        p += 2;
+        size_t k = 0;
+        while (k < name.size() && p + k < hdrs.size() && std::tolower(static_cast<unsigned char>(hdrs[p + k])) == name[k]) ++k;
+        if (k == name.size() && hdrs[p + k] == ':') return hdrs.substr(p + k + 1, hdrs.find("\r\n", p) - (p + k + 1));
+    }
+    return {};
+}
+
+// Moves the chunks of a "Transfer-Encoding: chunked" body that have arrived from req[at..] to `body`.
+// 1 = that was all of it, 0 = more to come, -1 = not a chunked body.
+static int read_chunks(const std::string& req, size_t& at, std::string& body) {
+    for (;;) {
+        const size_t eol = req.find("\r\n", at);
+        if (eol == std::string::npos) return 0;
+        if (!std::isxdigit(static_cast<unsigned char>(req[at]))) return -1;
+        const unsigned long long n = std::strtoull(req.c_str() + at, nullptr, 16);
+        if (n > (1ULL << 40)) return -1;
+        if (n == 0) return req.find("\r\n\r\n", eol) != std::string::npos; // trailers, if any, end with an empty line
+        if (req.size() < eol + 2 + n + 2) return 0;
+        body.append(req, eol + 2, n);
+        at = eol + 2 + n + 2;
+    }
+}
+
 static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& tok, std::mutex& eng_mu, const std::string& model_name) {
     std::string req;
     char buf[8192];
     size_t header_end = std::string::npos;
     size_t content_len = 0;
+    bool chunked = false;
+    int chunks = 0;
+    size_t chunk_at = 0;
+    std::string body;
     while (true) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) break;
@@ -2104,14 +2158,18 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             header_end = req.find("\r\n\r\n");
             if (header_end != std::string::npos) {
                 std::string hdrs = req.substr(0, header_end);
-                size_t cl = hdrs.find("Content-Length:");
-                if (cl == std::string::npos) cl = hdrs.find("content-length:");
-                if (cl != std::string::npos) content_len = static_cast<size_t>(std::strtoull(hdrs.c_str() + cl + 15, nullptr, 10));
+                content_len = static_cast<size_t>(std::strtoull(header_value(hdrs, "content-length").c_str(), nullptr, 10));
+                chunked = header_value(hdrs, "transfer-encoding").find("chunked") != std::string::npos;
+                if (chunked) { content_len = 0; chunk_at = header_end + 4; }
             }
+        }
+        if (chunked) {
+            if ((chunks = read_chunks(req, chunk_at, body)) != 0) break;
+            continue;
         }
         if (header_end != std::string::npos && req.size() >= header_end + 4 + content_len) break;
     }
-    if (header_end == std::string::npos || req.size() < header_end + 4 + content_len) { ::close(cfd); return; } // gone, or silent for too long
+    if (header_end == std::string::npos || req.size() < header_end + 4 + content_len || (chunked && chunks != 1)) { ::close(cfd); return; } // gone, or silent for too long
 
     size_t sp1 = req.find(' ');
     size_t sp2 = (sp1 != std::string::npos) ? req.find(' ', sp1 + 1) : std::string::npos;
@@ -2120,7 +2178,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     std::string path   = req.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = path.find('?');
     if (qpos != std::string::npos) path.resize(qpos);
-    std::string body   = req.substr(header_end + 4, content_len);
+    if (!chunked) body = req.substr(header_end + 4, content_len);
 
     if (method == "GET" && path == "/health") {
         send_json(cfd, 200, "OK", "{\"status\":\"ok\",\"engine\":\"janght-glm54\",\"model\":\"" + json_escape(model_name) + "\"}");
