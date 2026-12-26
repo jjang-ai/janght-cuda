@@ -929,6 +929,11 @@ fn parse_content_blocks(
                             blocks.push(ContentBlock::Text(t.to_string()));
                         }
                     }
+                    "refusal" => {
+                        if let Some(text) = obj.get("refusal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            blocks.push(ContentBlock::Text(text.to_string()));
+                        }
+                    }
                     "thinking" => {
                         if let Some(tvec) = think_opt.as_deref_mut() {
                             if let Some(t) = obj.get("thinking").and_then(|x| x.as_str()) {
@@ -1152,7 +1157,7 @@ pub fn parse_chat_conversation(
         let mut tool_calls = Vec::new();
 
         let content_val = obj.get("content").unwrap_or(&Value::Null);
-        let blocks = parse_content_blocks(
+        let mut blocks = parse_content_blocks(
             content_val,
             do_strip,
             vision_enabled,
@@ -1172,6 +1177,12 @@ pub fn parse_chat_conversation(
 
         let mut reasoning = None;
         if role == ChatRole::Assistant {
+            // Chat may put the refusal on the message instead of in content.
+            if blocks.is_empty() {
+                if let Some(text) = obj.get("refusal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    blocks.push(ContentBlock::Text(text.to_string()));
+                }
+            }
             if let Some(rc) = obj
                 .get("reasoning_content")
                 .or_else(|| obj.get("reasoning"))
