@@ -323,7 +323,7 @@ private:
     bool evict_one_host_prefix_entry(uint64_t protect_entry_id = 0);
     void free_pool_entry(size_t idx);
     bool ensure_kv_capacity(int slot_idx, int target_seq_len);
-    bool kv_pool_fits(int extra_tokens = 0) const;
+    bool kv_pool_fits(int extra_tokens = 0, int turns = 0) const;
     void stop_if_pool_full(const int* slot_ids, int n, janght_token_event_t* out, size_t n_out);
     void park_or_free_slot(int s, bool allow_park);
     void maybe_capture_checkpoint(int s, bool force);

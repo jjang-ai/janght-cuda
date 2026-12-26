@@ -15,7 +15,8 @@ def cut(s, a, b, keep_end=True):
 consts = "\n".join(re.search(rf"^inline constexpr int {n}\s*=.*?;", cfg, re.M)[0] for n in ("kMaxBatchSlots", "kMaxVerifyRows", "kMaxDraftPerSlot"))
 sam = cut(hdr, "struct SamSoftPriorTable {", "\n};") + cut(hdr, "class SkeletonSam {", "\n};")
 sam_impl = cut(ds, "uint64_t SkeletonSam::hash4(", "void SkeletonSam::build_soft_prior(", False)
-budget = cut(eng, "        const int def_uma_cap =", "        int rem_extra_rows = ") + cut(eng, "std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget))", ";")
+rows = cut(eng, "static int uma_batch_rows(int world_size) {", "\n}\n")
+budget = cut(eng, "        const int batch_rows  =", "        int rem_extra_rows = ") + cut(eng, "std::max(0, uma_row_cap - uma_b * (1 + per_slot_budget))", ";")
 arrays = "\n".join(re.search(rf"^ +\w+ +{n}\[kMaxBatchSlots\]\[\w+\]\{{\}};", eng, re.M)[0] for n in ("b_draft_toks", "b_draft_conf", "b_draft_is_sam"))
 limit = cut(eng, "            const int rem_ctx = static_cast<int>(cfg_.max_ctx_len) - cur_seq - 1;", "            b_max_k[b] = max_k_allowed;", False)
 lookup = cut(eng, "                    sam_k = sl.sam.draft(max_k_allowed, b_draft_toks[b],", ";")
@@ -30,13 +31,13 @@ code = r'''
 #include <cstring>
 #include <unordered_map>
 #include <vector>
-''' + consts + sam + sam_impl + r'''
+''' + consts + rows + sam + sam_impl + r'''
 struct Slot { SkeletonSam sam; struct { int max_tokens = 100000; } params; int generated = 0; };
 int check(int world, int cap, int users) {
     struct { int world_size; } weights_{world};
     struct { int split_kv_cap; } aws_{cap};
     struct { int max_ctx_len = 131072; } cfg_;
-    const int B = users, env_uma_cap = 0; const size_t max_out = 2048;
+    const int B = users; const size_t max_out = 2048;
 ''' + budget + arrays + r'''
     int b_k[kMaxBatchSlots]{}, wrong = 0, total_M = 0, longest = 0;
     int32_t batch_toks_u[kMaxVerifyRows]{};

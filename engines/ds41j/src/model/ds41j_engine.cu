@@ -78,6 +78,15 @@ static size_t ckpt_max(bool uma) {
     static const long v = [] { const char* e = std::getenv("DS41J_CKPT_MAX"); return (e && *e) ? std::atol(e) : -1L; }();
     return v > 0 ? static_cast<size_t>(v) : (v < 0 && uma ? 160 : SIZE_MAX);
 }
+// Rows one Spark writing step may hold for all its replies together, from two replies up.
+static int uma_batch_rows(int world_size) {
+    static const int env_cap = [] {
+        const char* e = std::getenv("DS41J_UMA_BATCH_CAP");
+        const int v = (e && *e) ? std::atoi(e) : 0;
+        return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
+    }();
+    return env_cap > 0 ? env_cap : (world_size >= 4 ? 128 : (world_size >= 2 ? 160 : 64));
+}
 static int prefill_align() {
     static const int v = [] {
         const char* e = std::getenv("DS41J_PF_ALIGN");
@@ -5651,12 +5660,21 @@ bool Engine::ensure_kv_capacity(int slot_idx, int target_seq_len) {
 }
 
 // Can every request in progress finish reading its prompt and write one more pass, once all parked chats are evicted?
-// `extra_tokens` is a prompt about to be read outside the slots. Every rank holds the same pages, so every rank gets the same answer.
-bool Engine::kv_pool_fits(int extra_tokens) const {
+// `extra_tokens` is a prompt about to be read outside the slots, `turns` is how many replies write one more pass first.
+// Every rank holds the same pages, so every rank gets the same answer.
+bool Engine::kv_pool_fits(int extra_tokens, int turns) const {
     auto pages_for = [](int len, int src) {
         return static_cast<size_t>((len / kKvCompressRatios[src] + attn::kPageEntries) / attn::kPageEntries);
     };
-    size_t held = 0, grow = 0;
+    // What one pass may take for each of n replies: a private copy of the last page and the new pages, for each of the 4 sources.
+    // A pass writes at most 33 rows for one reply. With more replies a copy may use a reply's whole share: 80 with two on two Sparks.
+    auto pass_pages = [&](int n) {
+        const int rows = std::max(33, (weights_.is_uma && n > 1) ? (uma_batch_rows(weights_.world_size) + n - 1) / n : 0);
+        int pages = 0;
+        for (int ratio : kKvCompressRatios) pages += 1 + ((rows + ratio - 1) / ratio + attn::kPageEntries - 1) / attn::kPageEntries;
+        return static_cast<size_t>(n * pages);
+    };
+    size_t held = 0, grow = turns > 0 ? pass_pages(turns) : 0;
     int active = 0;
     for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
         const auto& sl = slots_[i];
@@ -5669,10 +5687,9 @@ bool Engine::kv_pool_fits(int extra_tokens) const {
         }
     }
     if (extra_tokens > 0) for (int src = 0; src < 4; ++src) grow += pages_for(extra_tokens, src);
-    // One pass writes at most 33 rows a slot: a private copy of the last page and one new page for each of the 4 sources.
     const int forks = !weights_.is_uma ? 0 : std::min(static_cast<int>(slots_.size()) - active,
         active == 1 ? dspark::YTreeForkOut::kMaxForks : std::min(active, attn::kMaxYTreeForks));
-    grow += 8ULL * static_cast<size_t>(active + forks);
+    grow += pass_pages(active) + 8ULL * static_cast<size_t>(forks);
     const size_t total = static_cast<size_t>(kv_pool_.total_pages());
     if (held + grow <= total) return true;
     if (grow > total) return false;
@@ -6508,16 +6525,20 @@ void Engine::sync_step(void* buf, size_t nbytes) { need_sync(comm_.bcast_step(bu
 bool Engine::answer_next() {
     static const int turns = []() {
         const char* e = std::getenv("DS41J_ANSWER_TURNS");
-        return e ? std::clamp(std::atoi(e), 0, 64) : 0;
+        // Default 1: replies already being written don't stand still until a long prompt has been read.
+        return e ? std::clamp(std::atoi(e), 0, 64) : 1;
     }();
     if (turns == 0) return false;
-    bool reading = false, answering = false;
+    bool reading = false;
+    int answering = 0;
     for (const auto& sl : slots_) {
-        reading   = reading   || sl.state == SlotState::Prefill;
-        answering = answering || sl.state == SlotState::Decode;
+        reading    = reading || sl.state == SlotState::Prefill;
+        answering += sl.state == SlotState::Decode;
     }
     if (!reading) { answers_since_read_ = turns; return false; }
-    if (answering && answers_since_read_ < turns) { ++answers_since_read_; return true; }
+    // Only when what these replies write now fits beside the pages kept for the prompt.
+    // Otherwise stop_if_pool_full would cut a reply that has room once the prompt is read.
+    if (answering > 0 && answers_since_read_ < turns && kv_pool_fits(0, answering)) { ++answers_since_read_; return true; }
     answers_since_read_ = 0;
     return false;
 }
@@ -6768,14 +6789,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             return (e != nullptr) && (std::atoi(e) != 0);
         }();
 
-        static const int env_uma_cap = []() {
-            const char* e = std::getenv("DS41J_UMA_BATCH_CAP");
-            if (!e || !*e) return 0;
-            int v = std::atoi(e);
-            return (v >= 16 && v <= kMaxVerifyRows) ? v : 0;
-        }();
-        const int def_uma_cap = (weights_.world_size >= 4) ? 128 : ((weights_.world_size >= 2) ? 160 : 64);
-        const int batch_rows  = (env_uma_cap > 0) ? env_uma_cap : def_uma_cap;
+        const int batch_rows  = uma_batch_rows(weights_.world_size);
         const int uma_max_out = (max_out > 0) ? static_cast<int>(std::min<size_t>(max_out, kMaxVerifyRows)) : kMaxVerifyRows;
         const int uma_b = std::min(B, kMaxBatchSlots);
         const int uma_row_cap = std::min({aws_.split_kv_cap, uma_max_out, (uma_b == 1) ? 32 : std::max(uma_b, batch_rows)});
