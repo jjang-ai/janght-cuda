@@ -309,6 +309,11 @@ impl StreamingDsmlParser {
         self.completed_tool_calls
     }
 
+    /// Is what comes next ordinary answer text, not part of a thought or of a block of calls?
+    pub fn in_prose(&self) -> bool {
+        matches!(self.mode, ParserMode::Prose)
+    }
+
     pub fn truncated_tool_call(&self) -> bool {
         self.truncated_tool_call
     }

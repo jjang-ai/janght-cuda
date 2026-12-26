@@ -246,12 +246,15 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     };
 
     let masker = compiled_schema.map(|schema| {
-        Box::new(ConstrainedMasker::new(
-            schema,
-            Arc::clone(&state.tokenizer),
-            Arc::clone(&state.bitmask_cache),
-            encoded.output_starts_in_thinking,
-        ))
+        Box::new(
+            ConstrainedMasker::new(
+                schema,
+                Arc::clone(&state.tokenizer),
+                Arc::clone(&state.bitmask_cache),
+                encoded.output_starts_in_thinking,
+            )
+            .with_tools(encoded.tools_active),
+        )
     });
     let ack = match state
         .driver

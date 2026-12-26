@@ -1009,7 +1009,8 @@ fn call_order(results: &[Option<&str>], calls: &[&str]) -> Option<Vec<usize>> {
 /// Clients may send the results of parallel tool calls in any order and link each one to its call by
 /// id. The prompt has no ids, so the model matches results to calls by position: put them in the
 /// order of the calls. Handles chat `tool` messages, Anthropic `tool_result` blocks and Responses items.
-fn tool_results_in_call_order(items: &[Value]) -> Cow<'_, [Value]> {
+/// `earlier` holds the ids of the calls that came just before `items`.
+fn tool_results_in_call_order<'a>(items: &'a [Value], earlier: &[&'a str]) -> Cow<'a, [Value]> {
     fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
         v.get(key).and_then(|x| x.as_str()).unwrap_or("")
     }
@@ -1020,7 +1021,7 @@ fn tool_results_in_call_order(items: &[Value]) -> Cow<'_, [Value]> {
     let is_result = |v: &Value| str_of(v, "role") == "tool" || str_of(v, "type") == "function_call_output";
 
     let mut out = Cow::Borrowed(items);
-    let mut calls: Vec<&str> = Vec::new();
+    let mut calls: Vec<&str> = earlier.to_vec();
     let mut i = 0;
     while i < items.len() {
         let item = &items[i];
@@ -1117,7 +1118,7 @@ pub fn parse_chat_conversation(
         return Err("messages must be a non-empty array".to_string());
     }
 
-    let msg_arr = tool_results_in_call_order(msg_arr);
+    let msg_arr = tool_results_in_call_order(msg_arr, &[]);
     let mut last_msg_prefix_flag = false;
 
     for (idx, item) in msg_arr.iter().enumerate() {
@@ -1235,6 +1236,15 @@ pub fn parse_responses_input(
     root: &Map<String, Value>,
     vision_enabled: bool,
 ) -> Result<(Vec<ChatMessage>, Vec<RawImageSource>), String> {
+    parse_responses_input_after(root, vision_enabled, &[])
+}
+
+/// The same for input that continues a stored response with these tool calls (`call_id`s).
+pub fn parse_responses_input_after<'a>(
+    root: &'a Map<String, Value>,
+    vision_enabled: bool,
+    earlier_calls: &[&'a str],
+) -> Result<(Vec<ChatMessage>, Vec<RawImageSource>), String> {
     let mut messages: Vec<ChatMessage> = Vec::new();
     let mut images: Vec<RawImageSource> = Vec::new();
 
@@ -1266,7 +1276,7 @@ pub fn parse_responses_input(
             if items.is_empty() {
                 return Err("responses 'input' array must not be empty".to_string());
             }
-            for (idx, item) in tool_results_in_call_order(items).iter().enumerate() {
+            for (idx, item) in tool_results_in_call_order(items, earlier_calls).iter().enumerate() {
                 let obj = item
                     .as_object()
                     .ok_or_else(|| format!("input[{idx}] must be an object"))?;

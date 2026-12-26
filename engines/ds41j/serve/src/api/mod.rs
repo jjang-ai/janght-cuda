@@ -20,6 +20,7 @@ use crate::json_fsm::BitmaskLruCache;
 use crate::params::completion_tail_cfg;
 use crate::template::ChatMessage;
 use crate::tokenizer::{ModelTokenizer, StreamingUtf8Decoder};
+use crate::vision::RawImageSource;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ pub struct StoredResponse {
     pub id: String,
     pub response_json: Value,
     pub clean_messages: Vec<ChatMessage>,
+    /// The pictures of `clean_messages`, in order: a message only marks their places.
+    pub images: Vec<RawImageSource>,
     pub instructions: Option<String>,
     pub approx_bytes: usize,
 }

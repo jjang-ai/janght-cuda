@@ -17,14 +17,14 @@ use crate::json_fsm::{parse_response_format, ConstrainedMasker};
 use crate::params::{
     auto_shared_prefix_breakpoint, clamp_max_tokens_to_context, default_openai_max_tokens,
     parse_bool_field, parse_cache_controls, parse_explicit_max_tokens, parse_json_strict,
-    parse_openai_stops, parse_render_opts, parse_responses_input, parse_sampling,
+    parse_openai_stops, parse_render_opts, parse_responses_input_after, parse_sampling,
     parse_tool_choice, parse_tools, resolve_openai_thinking,
 };
 use crate::template::{
     encode_messages_1214_with_opts, ChatMessage, ChatRole, ContentBlock, ToolCallSpec,
 };
 use crate::tokenizer::StreamingUtf8Decoder;
-use crate::vision::{prepare_request_images, VisionError};
+use crate::vision::{prepare_request_images, RawImageSource, VisionError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,8 +71,14 @@ pub async fn handle_delete_response<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-fn estimate_stored_bytes(resp: &Value, msgs: &[ChatMessage]) -> usize {
+fn estimate_stored_bytes(resp: &Value, msgs: &[ChatMessage], images: &[RawImageSource]) -> usize {
     let mut bytes = resp.to_string().len() + 128;
+    for im in images {
+        bytes += match im {
+            RawImageSource::DataUrl(url) => url.len(),
+            RawImageSource::Base64 { data, .. } => data.len(),
+        };
+    }
     for m in msgs {
         for b in &m.blocks {
             if let ContentBlock::Text(t) = b {
@@ -251,7 +257,17 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             return;
         }
     };
-    let (parsed_messages, raw_images) = match parse_responses_input(root, state.vision_enabled) {
+    let earlier_calls: Vec<&str> = prev_resp
+        .iter()
+        .filter_map(|p| p.response_json["output"].as_array())
+        .flatten()
+        .filter_map(|item| item["call_id"].as_str())
+        .collect();
+    let (parsed_messages, new_images) = match parse_responses_input_after(
+        root,
+        state.vision_enabled,
+        &earlier_calls,
+    ) {
         Ok(r) => r,
         Err(e) => {
             let _ = write_simple_error(stream, 400, &e).await;
@@ -273,22 +289,18 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                 tool_calls: Vec::new(),
             });
         }
-        for m in &prev.clean_messages {
-            if m.role == ChatRole::System && effective_instructions.is_some() {
-                continue;
-            }
-            combined.push(m.clone());
-        }
-        for m in parsed_messages {
-            if m.role == ChatRole::System && explicit_instructions.is_some() {
-                continue;
-            }
-            combined.push(m);
-        }
+        // The instructions, where there are any, are the first message of either list. Other
+        // system and developer messages belong to the conversation.
+        let first = |instructions: &Option<String>| usize::from(instructions.is_some());
+        combined.extend(prev.clean_messages.iter().skip(first(&prev.instructions)).cloned());
+        combined.extend(parsed_messages.into_iter().skip(first(&explicit_instructions)));
         combined
     } else {
         parsed_messages
     };
+    // The earlier turns still show their pictures.
+    let mut raw_images = prev_resp.as_ref().map_or_else(Vec::new, |p| p.images.clone());
+    raw_images.extend(new_images);
     // Snapshot clean messages BEFORE template/tool injection for stateful chaining.
     let clean_input_messages = messages.clone();
 
@@ -381,12 +393,15 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     };
 
     let masker = compiled_schema.map(|schema| {
-        Box::new(ConstrainedMasker::new(
-            schema,
-            Arc::clone(&state.tokenizer),
-            Arc::clone(&state.bitmask_cache),
-            encoded.output_starts_in_thinking,
-        ))
+        Box::new(
+            ConstrainedMasker::new(
+                schema,
+                Arc::clone(&state.tokenizer),
+                Arc::clone(&state.bitmask_cache),
+                encoded.output_starts_in_thinking,
+            )
+            .with_tools(encoded.tools_active),
+        )
     });
     let ack = match state
         .driver
@@ -502,11 +517,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                         &parsed.reasoning,
                         &tcs,
                     ));
-                    let approx_bytes = estimate_stored_bytes(&resp, &next_clean);
+                    let approx_bytes = estimate_stored_bytes(&resp, &next_clean, &raw_images);
                     state.response_store.insert(StoredResponse {
                         id: resp_id.clone(),
                         response_json: resp.clone(),
                         clean_messages: next_clean,
+                        images: raw_images,
                         instructions: effective_instructions,
                         approx_bytes,
                     });
@@ -1015,11 +1031,12 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             }
         }
         next_clean.push(build_assistant_clean_msg(&content_acc, &full_reasoning, &tcs_acc));
-        let approx_bytes = estimate_stored_bytes(&final_resp, &next_clean);
+        let approx_bytes = estimate_stored_bytes(&final_resp, &next_clean, &raw_images);
         state.response_store.insert(StoredResponse {
             id: resp_id.clone(),
             response_json: final_resp.clone(),
             clean_messages: next_clean,
+            images: raw_images,
             instructions: effective_instructions,
             approx_bytes,
         });

@@ -13,6 +13,7 @@
 //! - Local `$ref` into `$defs` / `definitions` (depth-bounded).
 //! - Thinking-mode passthrough (`<think>...</think>` before JSON starts).
 
+use crate::dsml::{StreamEvent, StreamingDsmlParser, DSML_CALLS_OPEN};
 use crate::tokenizer::ModelTokenizer;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 const MAX_DEPTH: usize = 32;
 const MAX_ACTIVE_BRANCHES: usize = 32;
 const MAX_REF_DEPTH: usize = 16;
+const MAX_UNION_STEPS: usize = 1_000_000;
 pub const BITMASK_LRU_SLOTS: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -84,7 +86,14 @@ impl CompiledSchema {
     pub fn compile(schema: &Value) -> Result<Arc<Self>, String> {
         let mut nodes = vec![SchemaNode::Any];
         let defs = collect_defs(schema);
-        let root = compile_node(schema, &defs, &mut nodes, 0)?;
+        let mut refs = Refs::default();
+        let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
+        // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
+        while let Some((target, id)) = refs.todo.pop() {
+            let node = compile_node(&defs[&target], &defs, &mut refs, &mut nodes, 0)?;
+            nodes[id as usize] = SchemaNode::AnyOf(vec![node]);
+        }
+        flatten_unions(&mut nodes)?;
         let canon = serde_json::to_vec(schema).unwrap_or_default();
         let fingerprint = fnv1a_bytes(&canon);
         Ok(Arc::new(Self {
@@ -93,6 +102,37 @@ impl CompiledSchema {
             fingerprint,
         }))
     }
+}
+
+/// Point every `AnyOf` straight at the nodes it ends in. `$ref`s can chain them to any depth and back to themselves,
+/// so following them while decoding could overflow the stack.
+fn flatten_unions(nodes: &mut [SchemaNode]) -> Result<(), String> {
+    let mut seen = vec![usize::MAX; nodes.len()];
+    let mut steps = 0;
+    // A `$ref` target has a higher id than the reference, so going down meets most unions already flat.
+    for u in (0..nodes.len()).rev() {
+        if !matches!(nodes[u], SchemaNode::AnyOf(_)) {
+            continue;
+        }
+        let mut leaves = Vec::new();
+        let mut todo = vec![u as u32];
+        while let Some(id) = todo.pop() {
+            if std::mem::replace(&mut seen[id as usize], u) == u {
+                continue;
+            }
+            if let SchemaNode::AnyOf(subs) = &nodes[id as usize] {
+                steps += subs.len();
+                if steps > MAX_UNION_STEPS {
+                    return Err("json_schema has too many nested unions".to_string());
+                }
+                todo.extend(subs.iter().rev());
+            } else {
+                leaves.push(id);
+            }
+        }
+        nodes[u] = SchemaNode::AnyOf(leaves);
+    }
+    Ok(())
 }
 
 fn collect_defs(root: &Value) -> HashMap<String, Value> {
@@ -109,14 +149,22 @@ fn collect_defs(root: &Value) -> HashMap<String, Value> {
     defs
 }
 
+/// The node of every `$ref` target met so far, and the targets still to compile.
+#[derive(Default)]
+struct Refs {
+    ids: HashMap<String, u32>,
+    todo: Vec<(String, u32)>,
+}
+
 fn compile_node(
     val: &Value,
     defs: &HashMap<String, Value>,
+    refs: &mut Refs,
     nodes: &mut Vec<SchemaNode>,
     depth: usize,
 ) -> Result<u32, String> {
     if depth >= MAX_REF_DEPTH {
-        return Ok(0); // SchemaNode::Any fallback on excessive depth / cyclic $ref
+        return Ok(0); // SchemaNode::Any fallback on excessive depth
     }
     let Some(obj) = val.as_object() else {
         if val.as_bool() == Some(true) {
@@ -126,8 +174,15 @@ fn compile_node(
     };
 
     if let Some(r) = obj.get("$ref").and_then(|v| v.as_str()) {
-        if let Some(target) = defs.get(r) {
-            return compile_node(target, defs, nodes, depth + 1);
+        if let Some(&id) = refs.ids.get(r) {
+            return Ok(id);
+        }
+        if defs.contains_key(r) {
+            let id = nodes.len() as u32;
+            nodes.push(SchemaNode::Any); // replaced once the target is compiled
+            refs.ids.insert(r.to_string(), id);
+            refs.todo.push((r.to_string(), id));
+            return Ok(id);
         }
         return Err(format!("unresolved local $ref '{r}' in json_schema"));
     }
@@ -164,7 +219,7 @@ fn compile_node(
             }
             let mut branches = Vec::with_capacity(arr.len());
             for sub in arr {
-                branches.push(compile_node(sub, defs, nodes, depth + 1)?);
+                branches.push(compile_node(sub, defs, refs, nodes, depth + 1)?);
             }
             let id = nodes.len() as u32;
             nodes.push(SchemaNode::AnyOf(branches));
@@ -175,11 +230,11 @@ fn compile_node(
     // `type` can be a string or array of strings
     if let Some(t_arr) = obj.get("type").and_then(|v| v.as_array()) {
         let mut branches = Vec::with_capacity(t_arr.len());
-        for t in t_arr {
-            if let Some(ts) = t.as_str() {
+        for (i, t) in t_arr.iter().enumerate() {
+            if let Some(ts) = t.as_str().filter(|_| !t_arr[..i].contains(t)) {
                 let mut sub = obj.clone();
                 sub.insert("type".to_string(), Value::String(ts.to_string()));
-                branches.push(compile_node(&Value::Object(sub), defs, nodes, depth + 1)?);
+                branches.push(compile_node(&Value::Object(sub), defs, refs, nodes, depth + 1)?);
             }
         }
         if branches.is_empty() {
@@ -231,7 +286,7 @@ fn compile_node(
         }
         "array" => {
             let items = match obj.get("items") {
-                Some(it) => compile_node(it, defs, nodes, depth + 1)?,
+                Some(it) => compile_node(it, defs, refs, nodes, depth + 1)?,
                 None => 0,
             };
             let min_items = obj
@@ -255,7 +310,7 @@ fn compile_node(
             let mut name_to_idx: HashMap<String, usize> = HashMap::new();
             if let Some(pm) = obj.get("properties").and_then(|v| v.as_object()) {
                 for (k, v) in pm {
-                    let vnode = compile_node(v, defs, nodes, depth + 1)?;
+                    let vnode = compile_node(v, defs, refs, nodes, depth + 1)?;
                     let quoted = serde_json::to_vec(k).unwrap_or_else(|_| format!("\"{k}\"").into_bytes());
                     let idx = props.len();
                     name_to_idx.insert(k.clone(), idx);
@@ -288,7 +343,7 @@ fn compile_node(
                 Some(Value::Bool(false)) => AdditionalProps::False,
                 Some(Value::Bool(true)) | None => AdditionalProps::True,
                 Some(sub @ Value::Object(_)) => {
-                    AdditionalProps::Schema(compile_node(sub, defs, nodes, depth + 1)?)
+                    AdditionalProps::Schema(compile_node(sub, defs, refs, nodes, depth + 1)?)
                 }
                 Some(_) => AdditionalProps::True,
             };
@@ -380,6 +435,8 @@ enum Frame {
         node_id: u32,
         seen_mask: u64,
         need_comma: bool,
+        /// A `,` was just read: a key must follow, `}` would be a trailing comma.
+        after_comma: bool,
     },
     /// Matching a fixed property key (`additionalProperties: false`, opening `"` already consumed).
     /// `cand_mask` has bit `i` set iff `props[i]` is unvisited and matches all bytes seen so far.
@@ -634,6 +691,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
             node_id,
             seen_mask,
             need_comma,
+            after_comma,
         } => {
             if is_ws(b) {
                 push_unique(out, br.clone());
@@ -649,7 +707,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 _ => return,
             };
             if b == b'}' {
-                if (*seen_mask & req_mask) == req_mask {
+                if !*after_comma && (*seen_mask & req_mask) == req_mask {
                     let mut next = br.clone();
                     complete_value(&mut next.stack);
                     push_unique(out, next);
@@ -676,6 +734,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                             node_id: *node_id,
                             seen_mask: *seen_mask,
                             need_comma: false,
+                            after_comma: true,
                         };
                         push_unique(out, next);
                     }
@@ -872,6 +931,7 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                     node_id: *node_id,
                     seen_mask: *seen_mask,
                     need_comma: true,
+                    after_comma: false,
                 };
                 next.stack.push(Frame::Value(*val_node));
                 push_unique(out, next);
@@ -896,7 +956,8 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 _ => return,
             };
             if b == b']' {
-                if (*count as usize) >= min_items {
+                // Right after a `,` (elements seen, no comma due) a value must follow.
+                if (*need_comma || *count == 0) && (*count as usize) >= min_items {
                     let mut next = br.clone();
                     complete_value(&mut next.stack);
                     push_unique(out, next);
@@ -946,6 +1007,7 @@ fn step_value_start(
                     node_id,
                     seen_mask: 0,
                     need_comma: false,
+                    after_comma: false,
                 };
                 push_unique(out, next);
             }
@@ -1026,6 +1088,7 @@ fn step_value_start(
                     node_id,
                     seen_mask: 0,
                     need_comma: false,
+                    after_comma: false,
                 };
                 push_unique(out, next);
             }
@@ -1105,6 +1168,7 @@ fn step_value_start(
             }
         }
         SchemaNode::AnyOf(subs) => {
+            // One level deep: `flatten_unions` left no `AnyOf` among them.
             for &sub_id in subs {
                 step_value_start(schema, br, sub_id, b, out);
             }
@@ -1241,9 +1305,13 @@ impl JsonFsm {
                         node_id,
                         seen_mask,
                         need_comma,
+                        after_comma,
                     } => {
                         fnv1a_u64(&mut h, 5);
-                        fnv1a_u64(&mut h, ((*node_id as u64) << 1) | (*need_comma as u64));
+                        fnv1a_u64(
+                            &mut h,
+                            ((*node_id as u64) << 2) | ((*after_comma as u64) << 1) | (*need_comma as u64),
+                        );
                         fnv1a_u64(&mut h, *seen_mask);
                     }
                     Frame::ObjectFixedKey {
@@ -1468,6 +1536,26 @@ pub struct ConstrainedMasker {
     think_end_id: Option<i32>,
     think_tail: String,
     consumed_tokens: usize,
+    tools_active: bool,
+    reply: ReplyKind,
+}
+
+/// With tools, a reply is the constrained JSON or a tool call: which one shows in its first bytes.
+enum ReplyKind {
+    /// What was written so far (whitespace and part of `<｜DSML｜ calls>`).
+    Undecided(Vec<u8>),
+    Json,
+    /// Inside the block of calls. The bytes are the start of a character that isn't complete yet.
+    ToolCalls(Box<StreamingDsmlParser>, Vec<u8>),
+    /// The block closed after at least one call: the reply is over.
+    Called,
+}
+
+/// Can `reply` be, or become, a reply that opens a block of tool calls?
+fn may_open_tool_calls(reply: &[u8]) -> bool {
+    let head = reply.trim_ascii_start();
+    let open = DSML_CALLS_OPEN.as_bytes();
+    head.starts_with(open) || open.starts_with(head)
 }
 
 impl ConstrainedMasker {
@@ -1486,6 +1574,64 @@ impl ConstrainedMasker {
             think_end_id,
             think_tail: String::new(),
             consumed_tokens: 0,
+            tools_active: false,
+            reply: ReplyKind::Json,
+        }
+    }
+
+    /// Let the model answer with a tool call instead of the JSON.
+    pub fn with_tools(mut self, tools_active: bool) -> Self {
+        self.tools_active = tools_active;
+        self.reply = self.new_reply();
+        self
+    }
+
+    fn new_reply(&self) -> ReplyKind {
+        if self.tools_active {
+            ReplyKind::Undecided(Vec::new())
+        } else {
+            ReplyKind::Json
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if let ReplyKind::Undecided(head) = &mut self.reply {
+            head.extend_from_slice(bytes);
+            if !may_open_tool_calls(head) {
+                self.reply = ReplyKind::Json;
+            } else if head.trim_ascii_start().starts_with(DSML_CALLS_OPEN.as_bytes()) {
+                let head = std::mem::take(head);
+                self.reply = ReplyKind::ToolCalls(Box::new(StreamingDsmlParser::new(false, true)), Vec::new());
+                return self.feed(&head);
+            }
+        }
+        let ReplyKind::ToolCalls(parser, rest) = &mut self.reply else {
+            let _ = self.fsm.advance_bytes(bytes);
+            return;
+        };
+        rest.extend_from_slice(bytes);
+        let whole = match std::str::from_utf8(rest) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => rest.len(),
+        };
+        let text = String::from_utf8_lossy(&rest[..whole]).into_owned();
+        rest.drain(..whole);
+        let mut events = Vec::new();
+        parser.push(&text, &mut events);
+        if !parser.in_prose() {
+            return;
+        }
+        if parser.completed_tool_calls() > 0 {
+            self.reply = ReplyKind::Called;
+            return;
+        }
+        // A block without a call: the JSON is still to come.
+        self.reply = ReplyKind::Json;
+        self.fsm = JsonFsm::new(Arc::clone(self.fsm.schema()));
+        for event in events {
+            if let StreamEvent::TextDelta(after) = event {
+                let _ = self.fsm.advance_bytes(after.as_bytes());
+            }
         }
     }
 
@@ -1495,6 +1641,7 @@ impl ConstrainedMasker {
         if generated.len() < self.consumed_tokens {
             // Rollback / reset safety
             self.fsm = JsonFsm::new(Arc::clone(self.fsm.schema()));
+            self.reply = self.new_reply();
             self.consumed_tokens = 0;
             self.think_tail.clear();
         }
@@ -1513,7 +1660,7 @@ impl ConstrainedMasker {
                             self.in_thinking = false;
                             self.think_tail.clear();
                             if !after.is_empty() {
-                                let _ = self.fsm.advance_bytes(after.as_bytes());
+                                self.feed(after.as_bytes());
                             }
                         } else if self.think_tail.len() > 32 {
                             let keep = self.think_tail.len() - 16;
@@ -1522,9 +1669,13 @@ impl ConstrainedMasker {
                         }
                     }
                 }
-            } else if let Some((bytes, is_special)) = self.tokenizer.token_bytes(tid) {
-                if !is_special && !bytes.is_empty() {
-                    let _ = self.fsm.advance_bytes(bytes);
+            } else {
+                let tok = Arc::clone(&self.tokenizer);
+                if let Some((bytes, is_special)) = tok.token_bytes(tid) {
+                    // `｜DSML｜` is a special token
+                    if !bytes.is_empty() && (!is_special || matches!(self.reply, ReplyKind::Undecided(_) | ReplyKind::ToolCalls(..))) {
+                        self.feed(bytes);
+                    }
                 }
             }
         }
@@ -1532,10 +1683,37 @@ impl ConstrainedMasker {
         if self.in_thinking {
             return false; // Unrestricted while reasoning inside <think>...</think>
         }
+        if matches!(self.reply, ReplyKind::ToolCalls(..)) {
+            return false; // The schema is for the final answer, not for a tool call
+        }
+        if matches!(self.reply, ReplyKind::Called) {
+            let eos = self.tokenizer.eos_token_id();
+            out_bits.fill(0);
+            let Some(word) = usize::try_from(eos).ok().and_then(|e| out_bits.get_mut(e >> 6)) else {
+                return false;
+            };
+            *word = 1u64 << (eos & 63);
+            return true;
+        }
 
         let bits = self.cache.get_or_compute(&self.fsm, &self.tokenizer, vocab_size);
         let n = out_bits.len().min(bits.len());
         out_bits[..n].copy_from_slice(&bits[..n]);
+        if let ReplyKind::Undecided(head) = &self.reply {
+            if !head.trim_ascii_start().is_empty() {
+                out_bits[..n].fill(0); // the opening tag has begun: finish it
+            }
+            let mut next = head.clone();
+            for id in 0..vocab_size.min(n * 64) {
+                if let Some((bytes, _)) = self.tokenizer.token_bytes(id as i32).filter(|(b, _)| !b.is_empty()) {
+                    next.truncate(head.len());
+                    next.extend_from_slice(bytes);
+                    if !next.trim_ascii_start().is_empty() && may_open_tool_calls(&next) {
+                        out_bits[id >> 6] |= 1u64 << (id & 63);
+                    }
+                }
+            }
+        }
         true
     }
 }

@@ -160,6 +160,10 @@ struct RecordingBackend {
     next_reply: Mutex<String>,
     active: Mutex<HashMap<u64, Vec<i32>>>,
     constrained_calls: Mutex<usize>,
+    /// `(span_start, span_len)` of the pictures of each request.
+    pictures: Mutex<Vec<Vec<(u32, u32)>>>,
+    /// Bytes the mask let each constrained reply begin with.
+    first_bytes: Mutex<Vec<Vec<u8>>>,
 }
 
 impl RecordingBackend {
@@ -170,6 +174,8 @@ impl RecordingBackend {
             next_reply: Mutex::new(reply.to_string()),
             active: Mutex::new(HashMap::new()),
             constrained_calls: Mutex::new(0),
+            pictures: Mutex::new(Vec::new()),
+            first_bytes: Mutex::new(Vec::new()),
         })
     }
 }
@@ -188,8 +194,9 @@ impl EngineBackend for RecordingBackend {
         &self,
         spec: &SubmitSpec,
         prompt_tokens: &[i32],
-        _images: &[JanghtImageC],
+        images: &[JanghtImageC],
     ) -> Result<u32, i32> {
+        self.pictures.lock().unwrap().push(images.iter().map(|i| (i.span_start, i.span_len)).collect());
         self.prompts.lock().unwrap().push(prompt_tokens.to_vec());
         let reply = self.next_reply.lock().unwrap().clone();
         let mut ids = self.tok.encode_literal(&reply);
@@ -211,6 +218,8 @@ impl EngineBackend for RecordingBackend {
             let rc = unsafe { cb(spec.request_id, std::ptr::null(), 0, bits.as_mut_ptr(), 512, mask_ctx) };
             assert!(rc == 0 || rc == 1);
             *self.constrained_calls.lock().unwrap() += 1;
+            let allowed = |b: &u8| (bits[(*b as usize + 10) >> 6] >> ((*b as usize + 10) & 63)) & 1 == 1;
+            self.first_bytes.lock().unwrap().push((0..=255u8).filter(allowed).collect());
         }
         self.submit(spec, prompt_tokens, images)
     }
@@ -396,6 +405,7 @@ fn test_response_store_lru_bounds() {
             id: format!("resp_{i}"),
             response_json: json!({"id": format!("resp_{i}")}),
             clean_messages: Vec::new(),
+            images: Vec::new(),
             instructions: None,
             approx_bytes: 1024,
         });
@@ -424,4 +434,285 @@ async fn test_sse_pacer_zero_overhead_idle_and_smooth_under_prefill() {
         active_pacer.pace_before_delta(1).await;
     }
     assert!(t1.elapsed() >= Duration::from_millis(12), "active pacer did not pace: {:?}", t1.elapsed());
+}
+
+#[test]
+fn test_json_fsm_never_ends_after_a_comma() {
+    let parse = |v: Value| parse_response_format(v.as_object().unwrap()).unwrap().unwrap();
+    let any = parse(json!({"response_format": {"type": "json_object"}}));
+    let schema = parse(json!({"response_format": {"type": "json_schema", "json_schema": {"schema": {
+        "type": "object",
+        "properties": {
+            "a": {"type": "integer"},
+            "b": {"type": "array", "items": {"type": "integer"}, "maxItems": 3}
+        },
+        "required": ["a"],
+        "additionalProperties": false
+    }}}}));
+    for text in [
+        r#"{"a":1}"#, r#"{"a":1,"b":[]}"#, r#"{"a":1,"b":[1]}"#, r#"{"a":1,"b":[1, 2]}"#, r#"{ "a" : 1 , "b" : [ ] }"#,
+        r#"{"a":1,}"#, r#"{"a":1, }"#, r#"{"b":[1],"a":1,}"#, r#"{"a":1,"b":[1,]}"#, r#"{"a":1,"b":[1,2, ]}"#,
+        r#"{,"a":1}"#, r#"{"a":1,"b":[,]}"#, r#"{"a":1,,"b":[]}"#,
+    ] {
+        let valid = serde_json::from_str::<Value>(text).is_ok();
+        assert_eq!(JsonFsm::new(Arc::clone(&any)).validates_full(text), valid, "json_object: {text}");
+        assert_eq!(JsonFsm::new(Arc::clone(&schema)).validates_full(text), valid, "json_schema: {text}");
+    }
+}
+
+#[test]
+fn test_recursive_schema_is_compiled_once_and_enforced_at_any_depth() {
+    // An expression tree: each of the 12 kinds of node has two children of the same type.
+    let kinds: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": {"const": format!("op{i}")},
+                    "l": {"$ref": "#/$defs/expr"},
+                    "r": {"$ref": "#/$defs/expr"}
+                },
+                "required": ["op", "l", "r"],
+                "additionalProperties": false
+            })
+        })
+        .chain([json!({"type": "integer"})])
+        .collect();
+    let schema = CompiledSchema::compile(&json!({"$ref": "#/$defs/expr", "$defs": {"expr": {"anyOf": kinds}}})).unwrap();
+    assert!(schema.nodes.len() < 100, "{} nodes", schema.nodes.len());
+    let nest = |leaf: &str| {
+        (0..10).fold(leaf.to_string(), |e, i| format!("{{\"op\":\"op{i}\",\"l\":1,\"r\":{e}}}"))
+    };
+    let fsm = JsonFsm::new(schema);
+    assert!(fsm.validates_full(&nest("7")));
+    assert!(!fsm.validates_full(&nest("\"7\"")));
+    assert!(!fsm.validates_full(&nest("{}")));
+
+    // Unions that lead back to each other without a value in between.
+    let loops = CompiledSchema::compile(&json!({
+        "$ref": "#/$defs/a",
+        "$defs": {
+            "a": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/b"}}, {"$ref": "#/$defs/b"}]},
+            "b": {"anyOf": [{"$ref": "#/$defs/a"}, {"type": "null"}]}
+        }
+    }));
+    let fsm = JsonFsm::new(loops.unwrap());
+    assert!(fsm.validates_full("[null,[[],null]]") && fsm.validates_full("null"));
+    assert!(!fsm.validates_full("[1]"));
+}
+
+#[test]
+fn test_schema_leaves_room_for_a_tool_call() {
+    let schema = CompiledSchema::compile(&json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}));
+    let schema = schema.unwrap();
+    let tok = ModelTokenizer::builtin_fallback();
+    let vocab = 129_280usize;
+    let dsml = tok.special_token_id("｜DSML｜").unwrap();
+    let encode = |text: &str| {
+        let mut ids = Vec::new();
+        for (i, part) in text.split("｜DSML｜").enumerate() {
+            if i > 0 {
+                ids.push(dsml);
+            }
+            ids.extend_from_slice(&tok.encode_literal(part));
+        }
+        ids
+    };
+    // Index of the first token of `reply` that the mask forbids.
+    let refused = |reply: &str, thinking: bool, tools: bool| {
+        let cache = Arc::new(BitmaskLruCache::new());
+        let mut m = ConstrainedMasker::new(Arc::clone(&schema), Arc::clone(&tok), cache, thinking).with_tools(tools);
+        let ids = encode(reply);
+        let mut bits = vec![0u64; vocab.div_ceil(64)];
+        let think_end = if thinking { reply.find("</think>").unwrap() + "</think>".len() } else { 0 };
+        (0..ids.len()).find(|&i| {
+            let masked = m.fill_allowed_bitset(&ids[..i], vocab, &mut bits);
+            assert!(masked || tools || i < think_end, "unmasked at {i}: {reply}");
+            masked && (bits[ids[i] as usize >> 6] >> (ids[i] as usize & 63)) & 1 == 0
+        })
+    };
+
+    let call = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    for reply in [call.to_string(), format!("\n\n{call}")] {
+        assert_eq!(refused(&reply, false, true), None, "{reply}");
+        assert!(refused(&reply, false, false).is_some(), "no tools, no call: {reply}");
+    }
+    let thought = format!("let me look: {{ </think>\n\n{call}");
+    assert_eq!(refused(&thought, true, true), None);
+    for tools in [false, true] {
+        assert_eq!(refused("{\"ok\": true}", false, tools), None);
+        assert_eq!(refused("hello", false, tools), Some(0));
+        assert_eq!(refused("{\"ok\": 1}", false, tools), Some(7));
+        assert_eq!(refused("{<｜DSML｜ calls>", false, tools), Some(1));
+        assert_eq!(refused("｜DSML｜", false, tools), Some(0));
+    }
+    // Once the tag has begun it must be finished.
+    assert_eq!(refused("<{", false, true), Some(1));
+    assert_eq!(refused("<｜DSML｜ invoke", false, true), Some(3));
+    // After the calls the reply is over. After a block without a call it still has to be the JSON.
+    let empty = "<｜DSML｜ calls></｜DSML｜ calls>";
+    assert_eq!(refused(&format!("{call}not JSON"), false, true), Some(encode(call).len()));
+    assert_eq!(refused(&format!("{empty}not JSON"), false, true), Some(encode(empty).len()));
+    assert_eq!(refused(&format!("{empty}{{\"ok\": true}}"), false, true), None);
+    // A closing tag inside a value is text.
+    let quoted = "<｜DSML｜ parameter name=\"p\" string=\"true\">é</｜DSML｜ calls> x</｜DSML｜ parameter>";
+    let quoted = call.replace("\"f\">\n", &format!("\"f\">\n{quoted}\n"));
+    assert_eq!(refused(&quoted, false, true), None);
+}
+
+#[test]
+fn test_long_chains_of_refs() {
+    // `end` is reached through 20,000 `$ref`s, on a thread with a small stack.
+    let chain = |link: fn(Value) -> Value| {
+        let mut defs = serde_json::Map::new();
+        for i in 0..20_000 {
+            defs.insert(format!("d{i}"), link(json!({"$ref": format!("#/$defs/d{}", i + 1)})));
+        }
+        defs.insert("d20000".to_string(), json!({"type": "integer"}));
+        json!({"$ref": "#/$defs/d0", "$defs": defs})
+    };
+    let aliases = chain(|next| next);
+    let unions = chain(|next| json!({"anyOf": [next, {"type": "null"}]}));
+    let check = move || {
+        let fsm = JsonFsm::new(CompiledSchema::compile(&aliases).unwrap());
+        assert!(fsm.validates_full("7") && !fsm.validates_full("true"));
+        assert!(CompiledSchema::compile(&unions).unwrap_err().contains("too many nested unions"));
+    };
+    std::thread::Builder::new().stack_size(256 << 10).spawn(check).unwrap().join().unwrap();
+}
+
+#[tokio::test]
+async fn test_tools_with_response_format_may_begin_a_call() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "{}");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let format = json!({"type": "json_object"});
+    let tools = json!([{"type": "function", "name": "f", "parameters": {"type": "object"}}]);
+    for (choice, may_call) in [("auto", true), ("none", false)] {
+        let chat = json!({
+            "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none",
+            "response_format": format, "tools": tools, "tool_choice": choice
+        });
+        let resp = json!({
+            "input": "hi", "reasoning": {"effort": "none"}, "text": {"format": format},
+            "tools": tools, "tool_choice": choice
+        });
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", resp)] {
+            assert_eq!(send_req(&st, "POST", path, Some(&body)).await.0, 200);
+            let first = backend.first_bytes.lock().unwrap().pop().unwrap();
+            assert!(first.contains(&b'{') && !first.contains(&b'a'), "{path} {choice}");
+            assert_eq!(first.contains(&b'<'), may_call, "{path} {choice}");
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_chained_responses_keep_the_pictures_of_earlier_turns() {
+    use base64::Engine as _;
+    let picture = |w: u32, h: u32| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(w, h).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        json!({"type": "input_image", "image_url": format!("data:image/png;base64,{b64}")})
+    };
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "A cat.");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), true, false, None, None);
+    for stream in [false, true] {
+        let mut prev = Value::Null;
+        backend.pictures.lock().unwrap().clear();
+        backend.prompts.lock().unwrap().clear();
+        for content in [
+            json!([{"type": "input_text", "text": "What is this?"}, picture(64, 64)]),
+            json!([{"type": "input_text", "text": "What colour?"}]),
+            json!([{"type": "input_text", "text": "And this?"}, picture(128, 32)]),
+        ] {
+            let body = json!({
+                "input": [{"role": "user", "content": content}], "previous_response_id": prev,
+                "reasoning": {"effort": "none"}, "stream": stream
+            });
+            let (code, text) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+            assert_eq!(code, 200, "{text}");
+            let last = text.lines().rev().find(|l| l.contains("resp_ds41_")).unwrap();
+            let v: Value = serde_json::from_str(last.trim_start_matches("data: ")).unwrap();
+            prev = if stream { v["response"]["id"].clone() } else { v["id"].clone() };
+        }
+        let pictures = backend.pictures.lock().unwrap().clone();
+        assert_eq!(pictures.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1, 2], "stream={stream}");
+        assert_eq!(pictures[0], pictures[1]);
+        assert_eq!(pictures[0][0], pictures[2][0]);
+        for (prompt, spans) in backend.prompts.lock().unwrap().iter().zip(&pictures) {
+            let places = prompt.iter().filter(|&&t| t == tok.image_token_id()).count();
+            assert_eq!(places, spans.iter().map(|s| s.1 as usize).sum::<usize>());
+        }
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = RecordingBackend::new(Arc::clone(&tok), "ok");
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let turns = [
+        (json!("Be brief."), "Rule one.", "First turn"),
+        (Value::Null, "Rule two.", "Second turn"),
+        (json!("Be verbose."), "Rule three.", "Third turn"),
+    ];
+    let mut prev = Value::Null;
+    for (instructions, rule, text) in turns {
+        let body = json!({
+            "instructions": instructions, "previous_response_id": prev, "reasoning": {"effort": "none"},
+            "input": [{"role": "developer", "content": rule}, {"role": "user", "content": text}]
+        });
+        let (code, b) = send_req(&st, "POST", "/v1/responses", Some(&body)).await;
+        assert_eq!(code, 200, "{b}");
+        prev = serde_json::from_str::<Value>(&b).unwrap()["id"].clone();
+    }
+    let prompts: Vec<String> = backend.prompts.lock().unwrap().iter().map(|p| tok.decode(p)).collect();
+    let wants: [&[&str]; 3] = [
+        &["Be brief.", "Rule one.", "First turn"],
+        &["Be brief.", "Rule one.", "First turn", "Rule two.", "Second turn"],
+        &["Be verbose.", "Rule one.", "First turn", "Rule two.", "Second turn", "Rule three.", "Third turn"],
+    ];
+    for (prompt, want) in prompts.iter().zip(wants) {
+        let at: Vec<Option<usize>> = want.iter().map(|w| prompt.find(w)).collect();
+        assert!(at.iter().all(Option::is_some) && at.windows(2).all(|w| w[0] < w[1]), "{want:?} in {prompt}");
+    }
+    assert!(!prompts[2].contains("Be brief."), "{}", prompts[2]);
+    assert_eq!(prompts[1].matches("Be brief.").count(), 1);
+    drv.shutdown();
+}
+
+#[tokio::test]
+async fn test_chained_tool_results_follow_the_order_of_the_stored_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let calls = "<｜DSML｜ calls><｜DSML｜ invoke name=\"paris\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"oslo\"></｜DSML｜ invoke></｜DSML｜ calls>";
+    let backend = RecordingBackend::new(Arc::clone(&tok), calls);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let tools = json!([{"type": "function", "name": "paris"}, {"type": "function", "name": "oslo"}]);
+    let ask = |input: Value, prev: Value| {
+        json!({"input": input, "previous_response_id": prev, "tools": tools, "reasoning": {"effort": "none"}})
+    };
+    let (_, b) = send_req(&st, "POST", "/v1/responses", Some(&ask(json!("Weather?"), Value::Null))).await;
+    let first: Value = serde_json::from_str(&b).unwrap();
+    let ids: Vec<&Value> = first["output"].as_array().unwrap().iter().map(|c| &c["call_id"]).collect();
+    assert_eq!(ids.len(), 2, "{b}");
+    // The second tool was faster.
+    let results = json!([
+        {"type": "function_call_output", "call_id": ids[1], "output": "snow"},
+        {"type": "function_call_output", "call_id": ids[0], "output": "sun"}
+    ]);
+    let (code, b) = send_req(&st, "POST", "/v1/responses", Some(&ask(results, first["id"].clone()))).await;
+    assert_eq!(code, 200, "{b}");
+    let prompt = tok.decode(&backend.prompts.lock().unwrap()[1]);
+    let at = |s: &str| prompt.find(s).unwrap();
+    assert!(at("invoke name=\"paris\"") < at("invoke name=\"oslo\""));
+    assert!(at("sun") < at("snow"), "{prompt}");
+    drv.shutdown();
 }
