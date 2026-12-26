@@ -348,6 +348,7 @@ cmd_start() {
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
     local model_name="" api_key=""
+    local explicit_engram=0
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
 
     while [[ $# -gt 0 ]]; do
@@ -359,7 +360,7 @@ cmd_start() {
             --pack)                  pack="$2"; shift 2 ;;
             --peer-pack)             peer_pack="$2"; shift 2 ;;
             --tokenizer)             tokenizer="$2"; shift 2 ;;
-            --engram|--engram-dir)   engram_dir="$2"; shift 2 ;;
+            --engram|--engram-dir)   engram_dir="$2"; explicit_engram=1; shift 2 ;;
             --verbs)                 local_verbs="$2"; shift 2 ;;
             --peer-verbs)            peer_verbs="$2"; shift 2 ;;
             --peers)                 peers_arg="$2"; shift 2 ;;
@@ -419,7 +420,7 @@ cmd_start() {
         elif [[ -d "${model_arg}" ]]; then
             [[ -f "${model_arg}/rank0.ds41j" ]] && pack="${pack:-${model_arg}/rank0.ds41j}"
             [[ -f "${model_arg}/tokenizer.json" ]] && tokenizer="${tokenizer:-${model_arg}/tokenizer.json}"
-            [[ -d "${model_arg}/engram" && "${engram_dir}" == "${ENGRAM_DIR_DEFAULT}" ]] && engram_dir="${model_arg}/engram"
+            [[ -d "${model_arg}/engram" && "$explicit_engram" == 0 ]] && engram_dir="${model_arg}/engram"
             [[ -z "${model_name}" ]] && model_name="$(basename "${model_arg}")"
         else
             echo "ERROR: --model must name an existing directory or .ds41j file: ${model_arg}" >&2
@@ -524,6 +525,20 @@ cmd_start() {
     if [[ -z "${pack}" || ! -f "${pack}" ]]; then
         echo "ERROR: Pack file not found (pass --pack /path/to/rank0.ds41j or run './janght-spark pack')." >&2
         exit 1
+    fi
+    # An explicit table path must not silently fall back to other tables or none.
+    if (( explicit_engram )); then
+        local tables="${engram_dir}"
+        if [[ ! -r "$tables/model-00047-of-00048.safetensors" ]]; then
+            tables="$tables/engram"
+        fi
+        if [[ -z "${engram_dir}" || ! -f "$tables/model-00047-of-00048.safetensors" ||
+              ! -r "$tables/model-00047-of-00048.safetensors" ||
+              ! -f "$tables/model-00048-of-00048.safetensors" ||
+              ! -r "$tables/model-00048-of-00048.safetensors" ]]; then
+            echo "ERROR: --engram-dir needs readable shards 47 and 48 in '${engram_dir}' or its engram subdirectory." >&2
+            return 1
+        fi
     fi
     if [[ -z "${peer_pack}" && "${world_size}" -eq 2 ]]; then
         peer_pack="${pack/rank0.ds41j/rank1.ds41j}"

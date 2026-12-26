@@ -347,6 +347,7 @@ cmd_start() {
     local profile="auto"
     local pack="" model_arg="" tokenizer="" tp="" gpus="" engram="${PACKS_ROOT}/engram"
     local listen="0.0.0.0" port="8080" bind="" max_slots="" kv_tokens="" ram_prefix_gib="" model_name="" api_key=""
+    local explicit_engram=0
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -356,7 +357,7 @@ cmd_start() {
             --tokenizer)             tokenizer="$2"; shift 2 ;;
             --tp)                    tp="$2"; shift 2 ;;
             --gpus)                  gpus="$2"; shift 2 ;;
-            --engram|--engram-dir)   engram="$2"; shift 2 ;;
+            --engram|--engram-dir)   engram="$2"; explicit_engram=1; shift 2 ;;
             --bind)                  bind="$2"; shift 2 ;;
             --listen)                listen="$2"; shift 2 ;;
             --port)                  port="$2"; shift 2 ;;
@@ -446,6 +447,20 @@ cmd_start() {
         exit 1
     fi
 
+    # An explicit table path must not silently fall back to other tables or none.
+    if (( explicit_engram )); then
+        local tables="${engram}"
+        if [[ ! -r "$tables/model-00047-of-00048.safetensors" ]]; then
+            tables="$tables/engram"
+        fi
+        if [[ -z "${engram}" || ! -f "$tables/model-00047-of-00048.safetensors" ||
+              ! -r "$tables/model-00047-of-00048.safetensors" ||
+              ! -f "$tables/model-00048-of-00048.safetensors" ||
+              ! -r "$tables/model-00048-of-00048.safetensors" ]]; then
+            echo "ERROR: --engram-dir needs readable shards 47 and 48 in '${engram}' or its engram subdirectory." >&2
+            return 1
+        fi
+    fi
     # Stop any existing managed instance gracefully before starting to avoid bind conflicts
     if server_pid >/dev/null; then
         cmd_stop --pid-file "${PID_FILE}" || true

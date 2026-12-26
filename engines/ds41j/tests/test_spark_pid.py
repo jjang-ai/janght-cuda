@@ -216,6 +216,8 @@ exec bash -c "${command_line//\/tmp\/ds41j_worker_r/$HOME\/ds41j_worker_r}"'''
     # Tables on a drive and an engine folder with spaces in their names.
     tables, build = tmp / "my disk/engram", tmp / "my build"
     tables.mkdir(parents=True)
+    for n in (47, 48):
+        (tables / f"model-{n:05}-of-00048.safetensors").touch()
     build.mkdir()
     for path in (head, worker, tmp / "libds41j.so"):
         shutil.copy(path, build)
