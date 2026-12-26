@@ -51,7 +51,7 @@ struct SamplingParams {
     bool     use_dfly2   = true;
     std::vector<int32_t> stop_tokens;
     // Optional token-level logit mask (e.g., JSON Schema FSM).
-    // Empty => 0 ns overhead, DFly2.1 unaffected. Non-empty => safe AR step-by-step on Rank 0.
+    // Called on Rank 0, once per token, with the tokens before it. DFly2.1 stays on: drafts count only where the masked target agrees.
     std::function<void(const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset)> logit_mask_fn;
 };
 

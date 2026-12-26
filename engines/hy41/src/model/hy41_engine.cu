@@ -2420,8 +2420,15 @@ bool Hy41Engine::generate(
     const bool need_logits = !greedy || has_mask;
     uint64_t rng = params.seed;
 
-    std::vector<float> logits_host(
-        !need_logits ? 0 : (has_mask ? static_cast<size_t>(kVocab) : (static_cast<size_t>(kDflyBlockSize) * kVocab)));
+    // Under a logit mask the drafter stays on too: drafts are proposed as usual and each verified row is masked before it is judged
+    const char* mask_env = std::getenv("HY41_SCHEMA_DRAFT");
+    const bool use_dfly = params.use_dfly2 && has_dfly2() && cfg_.dfly_draft_k > 0 &&
+                          (!has_mask || mask_env == nullptr || std::atoi(mask_env) != 0);
+    const char* sam_env = std::getenv("HY41_SAM");
+    const bool use_sam  = use_dfly && greedy && (sam_env == nullptr || std::atoi(sam_env) != 0);
+
+    const int logits_rows = !need_logits ? 0 : (!use_dfly ? 1 : ((use_sam && cfg_.world_size > 1) ? 16 : kDflyBlockSize));
+    std::vector<float> logits_host(static_cast<size_t>(logits_rows) * kVocab);
     std::vector<uint64_t> allowed_bitset;
     if (has_mask) allowed_bitset.resize((kVocab + 63) / 64, 0ULL);
 
@@ -2477,11 +2484,7 @@ bool Hy41Engine::generate(
     bool keep_going = (!on_token || on_token(next_tok)) && !is_stop(next_tok);
 
     // 3. Decode loop (Adaptive DFly2.1 Speculative + Long-Match SAM OR Pure AR!)
-    // When logit_mask_fn is active, disable DFly2.1 multi-token drafting for safe AR step-by-step masking.
     const auto t_dec0 = std::chrono::steady_clock::now();
-    const bool use_dfly = !has_mask && params.use_dfly2 && has_dfly2() && cfg_.dfly_draft_k > 0;
-    const char* sam_env = std::getenv("HY41_SAM");
-    const bool use_sam  = use_dfly && greedy && (sam_env == nullptr || std::atoi(sam_env) != 0);
     FastSuffixDrafter sam;
     int sam_min_match = 10; // High-precision threshold so neural DFly2.1 handles edits & SAM handles long verbatim echoes!
     int cur_draft_k   = std::min(cfg_.dfly_draft_k, 4);
@@ -2544,31 +2547,37 @@ bool Hy41Engine::generate(
             // Target verifies [anchor, d_1, ..., d_K] in ONE parallel forward!
             std::vector<int32_t> tgt_greedy(1 + actual_k, 0);
             if (!forward_tokens(verify_ids.data(), 1 + actual_k, 1 + actual_k,
-                                greedy ? nullptr : logits_host.data(),
+                                need_logits ? logits_host.data() : nullptr,
                                 true,
-                                greedy ? tgt_greedy.data() : nullptr)) {
+                                need_logits ? nullptr : tgt_greedy.data())) {
                 return false;
             }
 
             // Lossless verification (exact 0-ULP greedy OR exact rejection sampling!)
             int accepted = 0;
             int32_t bonus_tok = 0;
-            if (greedy) {
+            if (!need_logits) {
                 while (accepted < actual_k && tgt_greedy[accepted] == draft_toks[accepted]) {
                     ++accepted;
                 }
                 bonus_tok = tgt_greedy[accepted];
             } else {
-                // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h)
-                for (int j = 0; j < actual_k; ++j) {
-                    sampling_probs(logits_host.data() + static_cast<size_t>(j) * kVocab, kVocab,
-                                   params.temperature, params.top_k, params.top_p, p_tgt.data());
-                    if (!accept_draft(p_tgt.data(), draft_probs.data() + static_cast<size_t>(j) * kVocab, kVocab,
-                                      draft_toks[j], rng, bonus_tok)) goto done_verify;
-                    ++accepted;
+                // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h).
+                // Row j is masked for the text up to d_j, so only once d_1..d_j stand: the mask never sees a refused draft.
+                for (;; ++accepted) {
+                    float* row = logits_host.data() + static_cast<size_t>(accepted) * kVocab;
+                    if (has_mask) apply_logit_mask(row);
+                    if (greedy || accepted == actual_k) {
+                        sample_token_from_logits(row, kVocab, params, rng, bonus_tok);
+                        if (accepted == actual_k || bonus_tok != draft_toks[accepted]) break;
+                    } else {
+                        sampling_probs(row, kVocab, params.temperature, params.top_k, params.top_p, p_tgt.data());
+                        if (!accept_draft(p_tgt.data(), draft_probs.data() + static_cast<size_t>(accepted) * kVocab, kVocab,
+                                          draft_toks[accepted], rng, bonus_tok)) break;
+                    }
+                    if (has_mask) out_ids.push_back(draft_toks[accepted]);
                 }
-                sample_token_from_logits(logits_host.data() + static_cast<size_t>(actual_k) * kVocab, kVocab, params, rng, bonus_tok);
-                done_verify:;
+                if (has_mask) out_ids.resize(out_ids.size() - accepted); // emitted below
             }
 
             if (used_sam) {

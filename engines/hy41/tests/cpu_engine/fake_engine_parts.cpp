@@ -16,6 +16,11 @@ static std::vector<int32_t> words, text;     // words of this step, all words so
 static int draft_calls = 0;
 struct KvTag { int32_t pos, word; };
 
+static bool drafting = false;
+std::function<void(const int32_t*, int, float*, int)> target_logits;
+std::function<void(int, float*, int)> draft_logits;
+std::function<int32_t(int32_t)> draft_word;
+
 static bool inside(const void* p, size_t n) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
     auto it = blocks.upper_bound(b);
@@ -31,7 +36,14 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) { s
 cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = *t = 0; return cudaSuccess; }
 
 namespace hy41::kernels {
-void launch_embed_broadcast_hc(const int32_t* ids, const __nv_bfloat16*, __nv_bfloat16*, int M, int, cudaStream_t) { words.assign(ids, ids + M); }
+void launch_embed_broadcast_hc(const int32_t* ids, const __nv_bfloat16*, __nv_bfloat16*, int M, int, cudaStream_t) { words.assign(ids, ids + M); drafting = false; }
+void launch_embed_rows(const int32_t*, const __nv_bfloat16*, __nv_bfloat16*, int, int, cudaStream_t) { drafting = true; }
+void launch_bf16_linear_f32_out(const __nv_bfloat16*, const __nv_bfloat16*, float* out, int M, int N, int, cublasHandle_t, cudaStream_t) {
+    for (int m = 0; m < M; ++m) {
+        if (drafting && draft_logits) draft_logits(m, out + static_cast<size_t>(m) * N, N);
+        if (!drafting && target_logits) target_logits(text.data(), static_cast<int>(text.size()) - M + m + 1, out + static_cast<size_t>(m) * N, N);
+    }
+}
 
 void launch_kv_append(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16* c_kv, __nv_bfloat16*, int M, int prev, int ring, cudaStream_t, const int32_t* d_pos) {
     if (d_pos) prev = *d_pos;
@@ -86,6 +98,7 @@ void launch_local_argmax_f32(const float*, ArgmaxPair* out, int M, int, int, cud
 
 // Every fourth guess is wrong
 void launch_dfly_argmax_to_tok(const ArgmaxPair*, int, int32_t* prev, int32_t* out, cudaStream_t) {
+    if (draft_word) { *prev = *out = draft_word(*prev); return; }
     *prev = *out = next_word(*prev) + (++draft_calls % 4 == 0);
 }
 } // namespace hy41::kernels

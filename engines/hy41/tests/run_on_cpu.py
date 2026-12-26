@@ -37,7 +37,7 @@ def convert(text):
         text = text[:m.end()] + " cpu_mma_bf16_m16n8k16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1); }" + text[closing(text, m.end() - 1) + 1:]
     text = text.replace("extern __shared__ uint8_t smem_raw[];", "")
     out, at = [], 0
-    for m in re.finditer(r"(\bk_\w+)<<<(.*?)>>>\(", text, re.S):
+    for m in re.finditer(r"(\bk_\w+(?:<[^<>]*>)?)<<<(.*?)>>>\(", text, re.S):
         args, cut, depth = [], 0, 0
         for i, c in enumerate(m[2] + ","):
             depth += (c in "({") - (c in ")}")

@@ -555,7 +555,7 @@ void launch_bf16_linear_f32_out(
         k_bf16_gemm_small_m<4, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
     } else if (M == 5) {
         k_bf16_gemm_small_m<5, float, false><<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
-    } else if (M <= 8) {
+    } else if (M <= 16) {
         constexpr int MT = 8;
         dim3 grid((N + 3) / 4, (M + MT - 1) / MT);
         k_bf16_gemm_small_m<MT, float, false><<<grid, 128, 0, stream>>>(d_x, d_w, nullptr, d_y_f32, M, N, K);
