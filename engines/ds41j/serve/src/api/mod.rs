@@ -492,11 +492,11 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
         }
     }
 
-    if req.method == "GET" {
+    if req.method == "GET" || req.method == "HEAD" {
         if let Some(model_id) = req.path.strip_prefix("/v1/models/") {
             if !model_id.is_empty() && !model_id.contains('/') {
                 let served = state.openai_model_name();
-                if model_id == served
+                let (status, body) = if model_id == served
                     || model_id == DEFAULT_OPENAI_MODEL
                     || model_id == DEFAULT_ANTHROPIC_MODEL
                 {
@@ -506,9 +506,8 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
                         "created": 0,
                         "owned_by": "dealignai",
                         "max_model_len": state.max_model_len(),
-                    })
-                    .to_string();
-                    let _ = write_json_response(stream, 200, &body).await;
+                    });
+                    (200, body.to_string())
                 } else {
                     let body = serde_json::json!({
                         "error": {
@@ -516,9 +515,13 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + PeerDisconn
                             "type": "invalid_request_error",
                             "code": "model_not_found",
                         }
-                    })
-                    .to_string();
-                    let _ = write_json_response(stream, 404, &body).await;
+                    });
+                    (404, body.to_string())
+                };
+                if req.method == "HEAD" {
+                    let _ = write_head_response(stream, status, "application/json", body.len()).await;
+                } else {
+                    let _ = write_json_response(stream, status, &body).await;
                 }
                 return;
             }

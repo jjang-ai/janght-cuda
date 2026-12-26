@@ -890,9 +890,10 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 } else {
                     String::new()
                 };
+                // An added BOS is one of the tokens but not in a text prompt's echo.
+                let bos_hidden = add_special && prompt_text_opt.is_some();
+                let ptxt = prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
                 let out_text = if echo {
-                    let ptxt = prompt_text_opt
-                        .unwrap_or_else(|| state.tokenizer.decode(&prompt_ids));
                     format!("{ptxt}{next_text}")
                 } else {
                     next_text.clone()
@@ -901,15 +902,22 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                 let total_tok_slots = prompt_len + usize::from(include_next);
                 let mut tok_strs: Vec<String> = Vec::with_capacity(total_tok_slots);
                 let mut text_offsets: Vec<usize> = Vec::with_capacity(total_tok_slots);
+                // Offsets count characters of the text. A character can be split over several
+                // tokens: each of them points at it.
                 let mut cur_off = 0usize;
-                for &tid in &prompt_ids {
-                    let s = state.tokenizer.decode(&[tid]);
+                let mut decoder = StreamingUtf8Decoder::new();
+                let mut piece = String::new();
+                for (i, &tid) in prompt_ids.iter().enumerate() {
                     text_offsets.push(cur_off);
-                    cur_off += s.len();
-                    tok_strs.push(s);
+                    tok_strs.push(state.tokenizer.decode(&[tid]));
+                    if i > 0 || !bos_hidden {
+                        piece.clear();
+                        decoder.push_token(&state.tokenizer, tid, false, &mut piece);
+                        cur_off += piece.chars().count();
+                    }
                 }
                 if include_next {
-                    text_offsets.push(cur_off);
+                    text_offsets.push(ptxt.chars().count());
                     tok_strs.push(next_text);
                 }
 
@@ -981,6 +989,19 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                         "prompt_tokens_details": { "cached_tokens": 0 },
                     }
                 });
+                if want_stream {
+                    // The whole answer is ready: one chunk, then the usage as in any other stream.
+                    let (mut chunk, mut usage) = (resp.clone(), resp);
+                    if let Some(o) = chunk.as_object_mut() {
+                        o.shift_remove("usage");
+                    }
+                    usage["choices"] = json!([]);
+                    let frames = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+                    if write_sse_headers(stream).await.is_ok() {
+                        let _ = write_sse_frame(stream, frames.as_bytes()).await;
+                    }
+                    return;
+                }
                 let _ = write_json_response(stream, 200, &resp.to_string()).await;
             }
             Err(JANGHT_ERR_MISSING) => {
@@ -1045,6 +1066,11 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         cache_breakpoint: completion_bp,
     };
 
+    let echo_text = if echo {
+        prompt_text_opt.unwrap_or_else(|| state.tokenizer.decode(&prompt_ids))
+    } else {
+        String::new()
+    };
     let ack = match state.driver.submit(spec, prompt_ids, Vec::new()) {
         Ok(a) => a,
         Err(rc) => {
@@ -1086,7 +1112,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
                     "model": model,
                     "choices": [{
                         "index": 0,
-                        "text": gen.raw_text,
+                        "text": format!("{echo_text}{}", gen.raw_text),
                         "logprobs": Value::Null,
                         "finish_reason": finish_reason,
                     }],
@@ -1127,6 +1153,23 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
     let mut finished = false;
     let mut stream_err: Option<GenError> = None;
     let mut delta_buf = String::new();
+
+    if !echo_text.is_empty() {
+        let chunk = json!({
+            "id": cmpl_id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "text": echo_text, "logprobs": Value::Null, "finish_reason": Value::Null}],
+        });
+        if write_sse_frame(stream, format!("data: {chunk}\n\n").as_bytes())
+            .await
+            .is_err()
+        {
+            state.driver.cancel(req_id);
+            return;
+        }
+    }
 
     while !finished {
         let now = Instant::now();
