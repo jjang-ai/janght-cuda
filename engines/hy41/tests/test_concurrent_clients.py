@@ -32,6 +32,21 @@ def test_health_while_answering():
         assert time.time() - start < 1
 
 
+def test_request_without_end():
+    """300 MB of request must not stay in the server's memory: it answers 413 after 32 MiB. 20 MB is still read."""
+    with Server([*b"ok", EOS]) as s, socket.create_connection(("127.0.0.1", s.port), 10) as c:
+        c.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 300000000\r\n\r\n")
+        try:
+            for _ in range(300):
+                c.sendall(b" " * 1_000_000)
+        except OSError:
+            pass  # refused before all of it was sent
+        peak = int(next(x for x in open(f"/proc/{s.proc.pid}/status") if x.startswith("VmHWM")).split()[1]) >> 10
+        assert peak < 150, f"{peak} MiB held"
+        assert c.recv(1000).startswith(b"HTTP/1.1 413")
+        assert s.request("/v1/chat/completions", b" " * 20_000_000 + json.dumps(ASK).encode())[0] == 200
+
+
 def test_client_that_left_frees_the_engine():
     with Server(LONG, [*b"ok", EOS], delay_ms=20) as s:
         c = send_only(s.port, ASK)

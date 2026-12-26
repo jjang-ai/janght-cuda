@@ -1932,6 +1932,19 @@ static void send_json(int fd, int code, const char* status, const std::string& b
     send_all(fd, resp.data(), resp.size());
 }
 
+static constexpr size_t kMaxRequestBytes = 32u << 20; // as in janght-serve
+
+// Answers 413, then reads on for a moment: closing with unread data would reset the connection before the client has the answer.
+static void refuse_large_request(int fd) {
+    send_json(fd, 413, "Payload Too Large", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"request larger than 32 MiB\"}}");
+    ::shutdown(fd, SHUT_WR);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const timeval tv{1, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[65536];
+    while (std::chrono::steady_clock::now() < end && ::recv(fd, buf, sizeof(buf), 0) > 0) {}
+}
+
 static void send_response_not_found(int fd, const std::string& id) {
     send_json(fd, 404, "Not Found",
               "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"response_not_found\","
@@ -2154,6 +2167,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) break;
         req.append(buf, static_cast<size_t>(r));
+        if (req.size() > kMaxRequestBytes) { refuse_large_request(cfd); ::close(cfd); return; }
         if (header_end == std::string::npos) {
             header_end = req.find("\r\n\r\n");
             if (header_end != std::string::npos) {

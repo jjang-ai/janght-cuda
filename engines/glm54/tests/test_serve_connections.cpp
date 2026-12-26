@@ -176,6 +176,18 @@ int main() {
     ::usleep(100000);
     CHECK(healthy(port), "/health not answered while another client is idle");
     ::close(idle);
+    // 300 MB of request: refused after 32 MiB, not kept in memory.
+    const int big = dial(port);
+    const std::string head = "POST /v1/completions HTTP/1.1\r\nContent-Length: 300000000\r\n\r\n", mb(1000000, ' ');
+    ::send(big, head.data(), head.size(), 0);
+    for (int i = 0; i < 300 && ::send(big, mb.data(), mb.size(), MSG_NOSIGNAL) > 0; ++i) {}
+    char got[64] = {};
+    ::recv(big, got, sizeof(got) - 1, 0);
+    ::close(big);
+    CHECK(has(got, "HTTP/1.1 413"), "a request of 300 MB got: %s", got);
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    for (std::string line; std::getline(status, line);)
+        if (line.rfind("VmHWM:", 0) == 0) CHECK(std::stol(line.substr(6)) < 150 * 1024, "held in memory: %s", line.c_str());
     const int busy = dial(port);
     const std::string body = R"({"stream":true,"prompt":"a"})";
     const std::string q = "POST /v1/completions HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;

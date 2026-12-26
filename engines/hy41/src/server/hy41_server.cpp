@@ -134,6 +134,7 @@ static const char* http_status_text(int status) noexcept {
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
         case 500: return "Internal Server Error";
         default:  return "OK";
     }
@@ -147,6 +148,19 @@ static void send_http(int fd, int status, const char* ctype, const std::string& 
         status, http_status_text(status), ctype, body.size());
     send_all(fd, hdr, static_cast<size_t>(n));
     if (!body.empty()) send_all(fd, body.data(), body.size());
+}
+
+static constexpr size_t kMaxRequestBytes = 32u << 20; // as in janght-serve
+
+// Answers 413, then reads on for a moment: closing with unread data would reset the connection before the client has the answer.
+static void refuse_large_request(int fd) {
+    send_http(fd, 413, "application/json", "{\"error\":{\"message\":\"request larger than 32 MiB\",\"type\":\"invalid_request_error\"}}");
+    ::shutdown(fd, SHUT_WR);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const timeval tv{1, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[65536];
+    while (std::chrono::steady_clock::now() < end && ::recv(fd, buf, sizeof(buf), 0) > 0) {}
 }
 
 static void send_sse_headers(int fd) {
@@ -634,6 +648,7 @@ static void handle_client(int cfd, ServerState& st) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
         if (r <= 0) break;
         req.append(buf, static_cast<size_t>(r));
+        if (req.size() > kMaxRequestBytes) { refuse_large_request(cfd); return; }
         if (hdr_end == std::string::npos) {
             hdr_end = req.find("\r\n\r\n");
             if (hdr_end != std::string::npos) {
