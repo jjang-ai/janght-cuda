@@ -38,6 +38,7 @@ struct EngineConfig {
     bool        enable_mxfp8   = true;  // Block-32 OCP MXFP8 (UE8M0) linear shadows (override: HY41_EXACT_BF16=1)
     bool        enable_cert_lm = true;  // 100% 0-ULP Certified INT8-g32 Target LM head (override: HY41_CERT_HEAD=0)
     size_t      engram_lru_mb  = 512;
+    int         chat_cache_mb  = 0;    // memory per rank for the KV of earlier chats, so a chat that comes back is not read again (0 = off)
     bool        profile_layers = false;
     comm::CommConfig comm_cfg;
 };
@@ -128,6 +129,16 @@ struct SeqState {
     std::array<SwaLayerState, 30> swa;
 };
 
+// A copy of SeqState for a chat that is not the current one: only the rows in use, in one block of device memory.
+struct SavedChat {
+    std::vector<int32_t> tokens;
+    int swa_from = 0;             // SWA rows [swa_from, tokens.size()) are in the copy
+    int group_count = 0, tail_len = 0, tail_base_pos = 0;
+    engram::EngramTail engram_tail{};
+    uint8_t* d_rows = nullptr;
+    size_t   bytes  = 0;
+};
+
 // ============================================================================
 // Hy4.1-flash Native Blackwell Engine (TP=1 / TP=2 / TP=4 + DFly2.1 + Prefix Cache)
 // ============================================================================
@@ -149,7 +160,7 @@ public:
     const comm::DirectComm& comm() const noexcept { return comm_; }
     const engram::EngramProvider& engram() const noexcept { return engram_; }
 
-    // Reset active sequence state (clears prefix cache history on explicit reset if requested)
+    // Reset active sequence state (chats kept by chat_cache_mb stay)
     void reset_sequence();
 
     // Forward `n` tokens, updating KV/Indexer/Engram state, writing FP32 logits for the last
@@ -233,6 +244,16 @@ private:
     // Prefix cache snapshot (reuses exact prefix if new prompt extends/shares existing state)
     int prefix_match_len(const std::vector<int32_t>& prompt_ids) const;
     bool truncate_sequence_to(int keep_len);
+
+    // Earlier chats (chat_cache_mb), oldest first. Rank 0 decides, every rank keeps the same list.
+    std::vector<SavedChat> saved_chats_;
+    int last_prompt_len_ = 0;
+    // These return false if the ranks no longer reach each other
+    bool switch_chat(const std::vector<int32_t>& prompt_ids); // rank 0: put the current chat aside, bring back the one this prompt continues
+    bool chat_step(int op, int arg, bool* room = nullptr);    // rank 0: tell the workers, then run_chat_step()
+    bool run_chat_step(int op, int arg, bool* room = nullptr); // every rank
+    int  first_swa_row_to_save() const;                       // -1 if the current chat could not be continued from a copy
+    void copy_chat(SavedChat& c, bool save);
 
     // Internal step execution (all ranks execute identically!)
     bool execute_forward_impl(

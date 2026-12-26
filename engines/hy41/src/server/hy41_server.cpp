@@ -1176,6 +1176,7 @@ int main(int argc, char** argv) {
     hy41::EngineConfig ecfg;
     hy41::server::ServerConfig scfg;
     ecfg.rank = 0;
+    ecfg.chat_cache_mb = -1;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1195,6 +1196,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--tcp-port" && i + 1 < argc)    ecfg.comm_cfg.tcp_port = std::atoi(argv[++i]);
         else if (a == "--max-seq" && i + 1 < argc)     ecfg.max_seq_len = std::atoi(argv[++i]);
+        else if (a == "--chat-cache-mb" && i + 1 < argc) ecfg.chat_cache_mb = std::atoi(argv[++i]);
         else if (a == "--draft-k" && i + 1 < argc)     ecfg.dfly_draft_k = std::atoi(argv[++i]);
         else if (a == "--conf-stop" && i + 1 < argc)   ecfg.dfly_conf_stop = std::strtof(argv[++i], nullptr);
         else if (a == "--no-dfly2")                    ecfg.enable_dfly2 = false;
@@ -1209,6 +1211,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Usage: %s --pack <dir> --tp <1|2|4> [--peers r0,r1,...] [--port 8000]\n", argv[0]);
         return 1;
     }
+    if (ecfg.chat_cache_mb < 0) ecfg.chat_cache_mb = (ecfg.world_size == 1) ? 4096 : 0; // about 8 chats of 32K tokens; not yet run on several Sparks
     if (scfg.tokenizer_path.empty()) scfg.tokenizer_path = ecfg.pack_dir + "/tokenizer.json";
 
     hy41::server::Hy41Tokenizer tok;

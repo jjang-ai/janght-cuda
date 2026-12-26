@@ -7,13 +7,21 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <sys/socket.h>
 
 namespace fake {
 Counters count;
 uint32_t engram_masks[4] = {0, 0, 0, 0};
+size_t memory = 0, used = 0;
+int peer_fd = -1;
+long steps_left = -1;
+static bool lost() { if (steps_left > 0) { --steps_left; return false; } return steps_left == 0; }
+static bool put(const void* p, size_t n) { return send(peer_fd, p, n, MSG_NOSIGNAL) == ssize_t(n); }
+static bool get(void* p, size_t n) { return recv(peer_fd, p, n, MSG_WAITALL) == ssize_t(n); }
 static std::map<const uint8_t*, size_t> blocks;
-static std::vector<int32_t> words, text;     // words of this step, all words so far
-static int draft_calls = 0;
+std::vector<int32_t> text;
+static std::vector<int32_t> words;           // words of this step
+int draft_calls = 0;
 struct KvTag { int32_t pos, word; };
 
 static bool drafting = false;
@@ -26,14 +34,22 @@ static bool inside(const void* p, size_t n) {
     auto it = blocks.upper_bound(b);
     return it != blocks.begin() && (--it, b + n <= it->first + it->second);
 }
+static bool overruns(const void* p, size_t n) { return inside(p, 1) && !inside(p, n); }
 } // namespace fake
 using namespace fake;
 
-cudaError_t fake_malloc(void** p, size_t n) { *p = std::calloc(1, n); blocks[static_cast<uint8_t*>(*p)] = n; return cudaSuccess; }
-cudaError_t cudaFree(void* p) { blocks.erase(static_cast<uint8_t*>(p)); std::free(p); return cudaSuccess; }
+cudaError_t fake_malloc(void** p, size_t n) { *p = std::calloc(1, n); blocks[static_cast<uint8_t*>(*p)] = n; used += n; return cudaSuccess; }
+cudaError_t cudaFree(void* p) {
+    auto it = blocks.find(static_cast<uint8_t*>(p));
+    if (it != blocks.end()) { used -= it->second; blocks.erase(it); }
+    std::free(p); return cudaSuccess;
+}
 cudaError_t cudaFreeHost(void* p) { return cudaFree(p); }
-cudaError_t cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) { std::memmove(dst, src, n); return cudaSuccess; }
-cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = *t = 0; return cudaSuccess; }
+cudaError_t cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) {
+    if (overruns(dst, n) || overruns(src, n)) { ++count.copies_outside; return cudaSuccess; }
+    std::memmove(dst, src, n); return cudaSuccess;
+}
+cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *t = memory; *f = memory > used ? memory - used : 0; return cudaSuccess; }
 
 namespace hy41::kernels {
 void launch_embed_broadcast_hc(const int32_t* ids, const __nv_bfloat16*, __nv_bfloat16*, int M, int, cudaStream_t) { words.assign(ids, ids + M); drafting = false; }
@@ -109,11 +125,16 @@ bool DirectComm::init(const CommConfig& cfg, std::string*) { rank_ = cfg.rank; w
 void DirectComm::destroy() {}
 void DirectComm::expect_close() {}
 bool DirectComm::tcp_barrier() { return true; }
-bool DirectComm::send_step(uint32_t) { return true; }
-bool DirectComm::recv_op(uint32_t*) { return false; }
-bool DirectComm::bcast_step(void*, size_t) { return true; }
+bool DirectComm::send_step(uint32_t op) { if (lost()) return false; return peer_fd < 0 || put(&op, 4); }
+bool DirectComm::recv_op(uint32_t* op) { return peer_fd >= 0 && get(op, 4); }
+bool DirectComm::bcast_step(void* p, size_t n) { if (lost()) return false; return peer_fd < 0 || (rank_ == 0 ? put(p, n) : get(p, n)); }
 bool DirectComm::ring_wait_idle() { return true; }
 bool DirectComm::allgather_small(const void* mine, void* all, size_t n) {
+    if (lost()) return false;
+    if (peer_fd >= 0 && world_size_ == 2) {
+        std::memcpy(static_cast<uint8_t*>(all) + n * rank_, mine, n);
+        return put(mine, n) && get(static_cast<uint8_t*>(all) + n * (1 - rank_), n);
+    }
     std::memcpy(all, engram_masks, n * world_size_);
     std::memcpy(static_cast<uint8_t*>(all) + n * rank_, mine, n);
     return true;

@@ -116,7 +116,23 @@ enum WorkerOp : uint32_t {
     kOpRollback = 4u,
     kOpDfly     = 5u,
     kOpNllScore = 6u,
+    kOpChat     = 7u,
 };
+
+// Steps on the list of earlier chats
+enum ChatOp : int32_t {
+    kChatRoom = 0, // is there still kChatKeepFree on every rank?
+    kChatSave = 1, // copy the current chat to the end of the list, SWA rows from `arg` on, if every rank has room
+    kChatLoad = 2, // make chat `arg` the current one and take it off the list
+    kChatDrop = 3, // forget chat `arg`
+};
+struct ChatHeader {
+    int32_t op;
+    int32_t arg;
+};
+constexpr size_t kChatKeepFree  = 8ULL << 30; // earlier chats never take the last 8 GiB (the Engram LRU still grows after startup)
+constexpr int    kChatMinTokens = 512;        // shorter chats are read again quickly
+constexpr int    kChatSlack     = 64;         // a follow-up may differ in the last few tokens of the previous prompt
 
 struct NllScoreHeader {
     int32_t row_off;
@@ -319,6 +335,8 @@ void Hy41Engine::destroy() {
         ws_->graph_plans.clear();
         ws_.reset();
     }
+    for (auto& c : saved_chats_) cudaFree(c.d_rows);
+    saved_chats_.clear();
     for (auto& d : state_.dsa) {
         if (d.d_c_kv) cudaFree(d.d_c_kv);
         if (d.d_k_pe) cudaFree(d.d_k_pe);
@@ -671,27 +689,32 @@ void Hy41Engine::reset_sequence() {
     }
 }
 
-int Hy41Engine::prefix_match_len(const std::vector<int32_t>& prompt_ids) const {
-    const int lim = std::min<int>(static_cast<int>(state_.token_history.size()),
+// How much of `history` a prompt can reuse. SWA rows from swa_valid_from on are there, except those overwritten up to written_len.
+static int reusable_prefix(const std::vector<int32_t>& history, int swa_valid_from, int written_len, const std::vector<int32_t>& prompt_ids) {
+    const int lim = std::min<int>(static_cast<int>(history.size()),
                                   static_cast<int>(prompt_ids.size()));
     int match = 0;
-    while (match < lim && state_.token_history[match] == prompt_ids[match]) ++match;
+    while (match < lim && history[match] == prompt_ids[match]) ++match;
     // Never reuse the very last token so we always get fresh logits for prompt_ids.back()!
     if (match > 0 && match == static_cast<int>(prompt_ids.size())) --match;
     // Prefix cache safety for SWA circular ring: only reuse if SWA window hasn't overwritten [keep_len - 512 .. keep_len)
     // (counted from the longest text since the reset: an earlier truncation does not bring overwritten rows back)
-    if (match > 0 && state_.written_len - match > SwaLayerState::kRingCap - kSlidingWindow - 64) {
+    if (match > 0 && written_len - match > SwaLayerState::kRingCap - kSlidingWindow - 64) {
         return 0;
     }
     // DSA Indexer tail safety: align prefix reuse to multiple of 4 (group boundary) when > 0!
-    if (match > 0 && match < state_.seq_len) {
+    if (match > 0 && match < static_cast<int>(history.size())) {
         match &= ~3;
     }
     // Wave 6C DP-Prefill SWA tail safety: ensure [match - min(match, 512) .. match) is populated on all ranks!
-    if (match > 0 && (match - std::min(match, kSlidingWindow)) < state_.swa_valid_from) {
+    if (match > 0 && (match - std::min(match, kSlidingWindow)) < swa_valid_from) {
         return 0;
     }
     return match;
+}
+
+int Hy41Engine::prefix_match_len(const std::vector<int32_t>& prompt_ids) const {
+    return reusable_prefix(state_.token_history, state_.swa_valid_from, state_.written_len, prompt_ids);
 }
 
 bool Hy41Engine::truncate_sequence_to(int keep_len) {
@@ -712,6 +735,168 @@ bool Hy41Engine::truncate_sequence_to(int keep_len) {
         state_.engram_tail = sp.tail_after(keep_len);
     }
     return true;
+}
+
+// ============================================================================
+// Earlier chats: one generate() works on state_, the chats before it wait as compact copies in device memory
+// ============================================================================
+int Hy41Engine::first_swa_row_to_save() const {
+    const int len = state_.seq_len;
+    if (len < kChatMinTokens) return -1;
+    // A follow-up shares at least the previous prompt; its reply may come back without the thinking part.
+    int from = std::max(0, std::min(last_prompt_len_, len) - kChatSlack - kSlidingWindow);
+    from = std::max({from, state_.swa_valid_from, state_.written_len - (SwaLayerState::kRingCap - 64)});
+    return from <= std::max(0, len - kSlidingWindow) ? from : -1;
+}
+
+static size_t chat_bytes(int len, int group_count, int swa_from) {
+    constexpr size_t kRow = (kKvLoraRank + kQkRopeDim) * 2, kKey = kIdxHeadDim * 2;
+    return 12 * (len * kRow + (group_count + 4) * kKey) + 30 * (len - swa_from) * kRow;
+}
+
+void Hy41Engine::copy_chat(SavedChat& c, bool save) {
+    const int len = static_cast<int>(c.tokens.size());
+    uint8_t* at = c.d_rows;
+    auto move = [&](__nv_bfloat16* live, size_t values) {
+        if (values == 0) return;
+        void* dst = save ? static_cast<void*>(at) : static_cast<void*>(live);
+        const void* src = save ? static_cast<const void*>(live) : static_cast<const void*>(at);
+        HY41_CUDA_CHECK(cudaMemcpyAsync(dst, src, values * 2, cudaMemcpyDeviceToDevice, stream_));
+        at += values * 2;
+    };
+    for (auto& d : state_.dsa) {
+        move(d.d_c_kv, static_cast<size_t>(len) * kKvLoraRank);
+        move(d.d_k_pe, static_cast<size_t>(len) * kQkRopeDim);
+        move(d.d_grp_keys, static_cast<size_t>(c.group_count) * kIdxHeadDim);
+        move(d.d_tail_keys, 4 * kIdxHeadDim);
+    }
+    const int ring = SwaLayerState::kRingCap;
+    for (auto& s : state_.swa) {
+        for (int pos = c.swa_from; pos < len;) {
+            const size_t slot = pos % ring;
+            const int rows = std::min(len - pos, ring - pos % ring);
+            move(s.d_c_kv + slot * kKvLoraRank, static_cast<size_t>(rows) * kKvLoraRank);
+            move(s.d_k_pe + slot * kQkRopeDim, static_cast<size_t>(rows) * kQkRopeDim);
+            pos += rows;
+        }
+    }
+    HY41_CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
+// On a Spark cudaMemGetInfo leaves out the page cache, which the system gives back on demand: 6 GiB instead of 20 after loading a pack
+static size_t free_memory() {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
+    int dev = 0, unified = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&unified, cudaDevAttrIntegrated, dev) != cudaSuccess || !unified) return free_b;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) if (std::sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+        std::fclose(f);
+        free_b = std::max<size_t>(free_b, kb * 1024ULL);
+    }
+    return free_b;
+}
+
+bool Hy41Engine::run_chat_step(int op, int arg, bool* room) {
+    if (op == kChatDrop || op == kChatLoad) {
+        if (arg < 0 || arg >= static_cast<int>(saved_chats_.size())) return false;
+        SavedChat& c = saved_chats_[arg];
+        if (op == kChatLoad) {
+            const int len = static_cast<int>(c.tokens.size());
+            copy_chat(c, false);
+            state_.seq_len = state_.written_len = len;
+            state_.swa_valid_from = c.swa_from;
+            state_.token_history = std::move(c.tokens);
+            state_.engram_tail = c.engram_tail;
+            for (auto& s : state_.swa) s.len = len;
+            for (auto& d : state_.dsa) {
+                d.len = len;
+                d.group_count = c.group_count;
+                d.tail_len = c.tail_len;
+                d.tail_base_pos = c.tail_base_pos;
+                d.last_topk_k = 0;
+            }
+        }
+        cudaFree(c.d_rows);
+        saved_chats_.erase(saved_chats_.begin() + arg);
+        return true;
+    }
+
+    // Room and Save need the same answer on every rank
+    const size_t free_b = free_memory();
+    SavedChat c;
+    uint32_t ok = 0, all_ok[4] = {0, 0, 0, 0};
+    if (op == kChatRoom) {
+        ok = free_b >= kChatKeepFree;
+    } else {
+        c.bytes = chat_bytes(state_.seq_len, state_.dsa[0].group_count, arg);
+        ok = free_b >= kChatKeepFree + c.bytes && cudaMalloc(&c.d_rows, c.bytes) == cudaSuccess;
+    }
+    const bool reached = comm_.allgather_small(&ok, all_ok, sizeof(ok));
+    bool all = reached;
+    for (int r = 0; r < cfg_.world_size; ++r) all = all && all_ok[r] != 0;
+    if (room) *room = all;
+    if (op == kChatRoom) return reached;
+    if (!all) {
+        if (ok) cudaFree(c.d_rows);
+        return reached;
+    }
+    c.tokens = state_.token_history;
+    c.swa_from = arg;
+    c.group_count = state_.dsa[0].group_count;
+    c.tail_len = state_.dsa[0].tail_len;
+    c.tail_base_pos = state_.dsa[0].tail_base_pos;
+    c.engram_tail = state_.engram_tail;
+    copy_chat(c, true);
+    saved_chats_.push_back(std::move(c));
+    return true;
+}
+
+bool Hy41Engine::chat_step(int op, int arg, bool* room) {
+    if (cfg_.world_size > 1) {
+        ChatHeader ch{op, arg};
+        if (!comm_.send_step(kOpChat) || !comm_.bcast_step(&ch, sizeof(ch))) return false;
+    }
+    return run_chat_step(op, arg, room);
+}
+
+bool Hy41Engine::switch_chat(const std::vector<int32_t>& prompt_ids) {
+    while (!saved_chats_.empty()) {
+        bool room = false;
+        if (!chat_step(kChatRoom, 0, &room)) return false;
+        if (room) break;
+        if (!chat_step(kChatDrop, 0)) return false;
+    }
+
+    const int here = prefix_match_len(prompt_ids);
+    int best = here, pick = -1;
+    for (int i = 0; i < static_cast<int>(saved_chats_.size()); ++i) {
+        const SavedChat& c = saved_chats_[i];
+        const int m = reusable_prefix(c.tokens, c.swa_from, static_cast<int>(c.tokens.size()), prompt_ids);
+        if (m > best) { best = m; pick = i; }
+    }
+
+    // The current chat is kept unless this prompt simply continues it
+    const int from = first_swa_row_to_save();
+    const bool continues = pick < 0 && here >= std::min(last_prompt_len_, state_.seq_len) - kChatSlack;
+    if (from >= 0 && !continues) {
+        const size_t budget = static_cast<size_t>(cfg_.chat_cache_mb) << 20;
+        const size_t need = chat_bytes(state_.seq_len, state_.dsa[0].group_count, from);
+        for (;;) {
+            size_t used = 0;
+            for (int i = 0; i < static_cast<int>(saved_chats_.size()); ++i) if (i != pick) used += saved_chats_[i].bytes; // `pick` leaves below
+            bool saved = false;
+            if (used + need <= budget && !chat_step(kChatSave, from, &saved)) return false;
+            if (saved) break;
+            const int oldest = (pick == 0) ? 1 : 0; // never the one this prompt needs
+            if (need > budget || oldest >= static_cast<int>(saved_chats_.size())) break;
+            if (!chat_step(kChatDrop, oldest)) return false;
+            if (pick > oldest) --pick;
+        }
+    }
+    return pick < 0 || chat_step(kChatLoad, pick);
 }
 
 bool Hy41Engine::execute_dp_prefill_impl(
@@ -2402,6 +2587,8 @@ bool Hy41Engine::generate(
     const auto t_start = std::chrono::steady_clock::now();
 
     // 1. Automatic prefix cache reuse!
+    if (cfg_.chat_cache_mb > 0 && !switch_chat(prompt_ids)) return false;
+    last_prompt_len_ = static_cast<int>(prompt_ids.size());
     int matched = prefix_match_len(prompt_ids);
     if (matched > 0) {
         if (matched < state_.seq_len) {
@@ -2725,6 +2912,10 @@ int Hy41Engine::run_worker_loop() {
             int keep = 0;
             if (!comm_.bcast_step(&keep, sizeof(keep))) return 1;
             truncate_sequence_to(keep);
+        } else if (op == kOpChat) {
+            ChatHeader ch{};
+            if (!comm_.bcast_step(&ch, sizeof(ch))) return 1;
+            if (!run_chat_step(ch.op, ch.arg)) return 1;
         } else if (op == kOpForward) {
             ForwardHeader fh{};
             if (!comm_.bcast_step(&fh, sizeof(fh))) return 1;
