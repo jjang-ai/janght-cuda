@@ -245,10 +245,10 @@ static bool parse_jstr(const std::string& s, size_t& i, std::string& out) {
     return true;
 }
 
-static void skip_jval(const std::string& s, size_t& i) {
+static bool skip_jval(const std::string& s, size_t& i) {
     skip_ws(s, i);
-    if (i >= s.size()) return;
-    if (s[i] == '"') { std::string tmp; parse_jstr(s, i, tmp); return; }
+    if (i >= s.size()) return false;
+    if (s[i] == '"') { std::string tmp; return parse_jstr(s, i, tmp); }
     if (s[i] == '{' || s[i] == '[') {
         int depth = 0;
         bool in_s = false;
@@ -263,9 +263,11 @@ static void skip_jval(const std::string& s, size_t& i) {
                 else if (c == '}' || c == ']') { if (--depth == 0) break; }
             }
         }
-        return;
+        return depth == 0;
     }
+    const size_t start = i;
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') ++i;
+    return i != start;
 }
 
 // Text given as a string, a list of strings, or a list of parts like {"type":"text","text":"..."}. Anything else is skipped.
@@ -467,6 +469,11 @@ public:
         std::ifstream ifs(path);
         if (!ifs) return false;
         std::string s((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+        // A partial download may already contain a usable-looking vocabulary.
+        size_t end = 0;
+        skip_ws(s, end);
+        if (end == s.size() || s[end] != '{' || !skip_jval(s, end)) return false;
 
         piece_to_id_.clear();
         special_to_id_.clear();
