@@ -5,6 +5,14 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FLEET_CONF="${FLEET_CONF:-$ROOT_DIR/fleet.conf}"
 HTTP_PORT="${HTTP_PORT:-8000}"
 
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --fleet) FLEET_CONF="${2:?Missing fleet file}"; shift 2 ;;
+    --port) HTTP_PORT="${2:?Missing HTTP port}"; shift 2 ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
 if [[ ! -f "$FLEET_CONF" ]]; then
   echo "Missing $FLEET_CONF (run './k3spark discover' first)" >&2
   exit 1

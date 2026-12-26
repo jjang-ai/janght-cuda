@@ -34,8 +34,15 @@ for r in 0 1 2 3; do
   wt_var="RANK${r}_WEIGHTS"
   host="${!ssh_var}"
   wt="${!wt_var}"
-  ssh -n -o StrictHostKeyChecking=no "$host" "mkdir -p $BIN_DIR \"\$(dirname $wt)\" && rm -f $BIN_DIR/k3w_pack $BIN_DIR/k3gb10_rank $BIN_DIR/k3front"
-  scp -q -o StrictHostKeyChecking=no "$ROOT_DIR/bin/k3w_pack" "$ROOT_DIR/bin/k3gb10_rank" "$ROOT_DIR/bin/k3front" "$FLEET_CONF" "$host:$BIN_DIR/"
+  # Copy beside the installed programs. An interrupted transfer must not replace any of them.
+  stage="$BIN_DIR/.pack.$$.$RANDOM"
+  printf -v config_name '%q' "${FLEET_CONF##*/}"
+  ssh -n -o StrictHostKeyChecking=no "$host" "mkdir -p $BIN_DIR \"\$(dirname $wt)\" && mkdir $stage"
+  if ! scp -q -o StrictHostKeyChecking=no "$ROOT_DIR/bin/k3w_pack" "$ROOT_DIR/bin/k3gb10_rank" "$ROOT_DIR/bin/k3front" "$FLEET_CONF" "$host:$stage/"; then
+    ssh -n -o StrictHostKeyChecking=no "$host" "rm -f $stage/k3w_pack $stage/k3gb10_rank $stage/k3front $stage/$config_name && rmdir $stage" || true
+    exit 1
+  fi
+  ssh -n -o StrictHostKeyChecking=no "$host" "mv -f $stage/k3w_pack $stage/k3gb10_rank $stage/k3front $stage/$config_name $BIN_DIR/ && rmdir $stage"
   ssh -n -o StrictHostKeyChecking=no "$host" "$BIN_DIR/k3w_pack --model \"$MODEL_DIR\" --rank $r --out $wt --nvfp4 $NVFP4_MODE" &
   PIDS+=("$!")
 done

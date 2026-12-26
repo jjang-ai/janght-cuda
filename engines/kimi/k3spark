@@ -25,7 +25,7 @@ Usage:
   ./k3spark stop
       Cleanly stop k3front and all 4 k3gb10_rank daemons.
 
-  ./k3spark status
+  ./k3spark status [--fleet fleet.conf] [--port 8000]
       Show per-Spark daemon status, MemAvailable, GPU clocks, .k3w shards, and API health.
 
   ./k3spark logs [0|1|2|3|front]

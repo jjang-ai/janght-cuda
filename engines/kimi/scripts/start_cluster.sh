@@ -89,7 +89,8 @@ if [[ "$WAIT_READY" == "1" ]]; then
     sleep 1
   done
   echo ""
-  echo "Warning: Cluster still initializing or encountered an issue. Check './k3spark logs 0'." >&2
+  echo "Timed out waiting for the cluster. It may still be starting. Check './k3spark logs 0'." >&2
+  exit 1
 else
   echo "[k3spark] Started k3gb10 cluster; HTTP API on http://${RANK0_SSH}:${HTTP_PORT}"
 fi

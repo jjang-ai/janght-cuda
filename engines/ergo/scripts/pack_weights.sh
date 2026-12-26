@@ -38,8 +38,15 @@ for r in 0 1 2 3; do
   wt_var="RANK${r}_WEIGHTS"
   host="${!ssh_var}"
   wt="${!wt_var}"
-  ssh -n -o StrictHostKeyChecking=no "$host" "mkdir -p $BIN_DIR \"\$(dirname $wt)\" && rm -f $BIN_DIR/ergo_pack $BIN_DIR/ergo_rank $BIN_DIR/ergofront"
-  scp -q -o StrictHostKeyChecking=no "$ROOT_DIR/bin/ergo_pack" "$ROOT_DIR/bin/ergo_rank" "$ROOT_DIR/bin/ergofront" "$FLEET_CONF" "$host:$BIN_DIR/"
+  # Copy beside the installed programs. An interrupted transfer must not replace any of them.
+  stage="$BIN_DIR/.pack.$$.$RANDOM"
+  printf -v config_name '%q' "${FLEET_CONF##*/}"
+  ssh -n -o StrictHostKeyChecking=no "$host" "mkdir -p $BIN_DIR \"\$(dirname $wt)\" && mkdir $stage"
+  if ! scp -q -o StrictHostKeyChecking=no "$ROOT_DIR/bin/ergo_pack" "$ROOT_DIR/bin/ergo_rank" "$ROOT_DIR/bin/ergofront" "$FLEET_CONF" "$host:$stage/"; then
+    ssh -n -o StrictHostKeyChecking=no "$host" "rm -f $stage/ergo_pack $stage/ergo_rank $stage/ergofront $stage/$config_name && rmdir $stage" || true
+    exit 1
+  fi
+  ssh -n -o StrictHostKeyChecking=no "$host" "mv -f $stage/ergo_pack $stage/ergo_rank $stage/ergofront $stage/$config_name $BIN_DIR/ && rmdir $stage"
   ssh -n -o StrictHostKeyChecking=no "$host" "chmod +x $BIN_DIR/ergo_pack $BIN_DIR/ergo_rank $BIN_DIR/ergofront && $BIN_DIR/ergo_pack --model-dir \"$REMOTE_MODEL_DIR\" --out-dir \"\$(dirname $wt)\" --rank $r ${EXTRA_ARGS[*]:-}" &
   PIDS+=("$!")
 done
