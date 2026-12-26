@@ -375,6 +375,25 @@ void apply_logit_mask_f32(
     int vocab_b16_ws = 1,
     int vocab_b16_rank = 0);
 
+struct TokenPenalty {
+    int32_t row;    // logit row; unused for an entry that goes to every row
+    int32_t loc;    // column of this rank's logits
+    float   rep;    // repetition penalty; 1 = none
+    float   sub;    // subtracted after it
+};
+
+// Work item `i` of apply_token_penalties: the first `n_all` entries go to each of the `M` rows, the others to their own row.
+__host__ __device__ inline void apply_token_penalty(float* logits, const TokenPenalty* p, int i, int n_all, int M, int vocab_loc) {
+    const bool all = i < n_all * M;
+    const TokenPenalty e = p[all ? i / M : n_all + (i - n_all * M)];
+    float& l = logits[static_cast<size_t>(all ? i % M : e.row) * vocab_loc + e.loc];
+    if (e.rep != 1.0f) l = l > 0.0f ? l / e.rep : l * e.rep;
+    l -= e.sub;
+}
+
+// Repetition, presence and frequency penalties on `[M, vocab_loc]` F32 logits. No (row, column) pair may be named twice.
+void apply_token_penalties(float* d_logits, const TokenPenalty* d_entries, int n_all, int n_rows, int M, int vocab_loc, cudaStream_t stream);
+
 // Greedy argmax or seeded Philox4x32 Gumbel-Max (T > 0) per row on local vocab shard `[M, vocab_loc]`.
 // Produces `d_best [M]` (TopKCand with global token ID = vocab_off + local_id) AND optional
 // `d_top64 [M]` (`RowFilterPacket`) for single-exchange 2x Spark `top_k/top_p/min_p`!

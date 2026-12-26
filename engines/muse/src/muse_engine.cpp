@@ -239,7 +239,9 @@ void MuseEngine::destroy() {
     cf(d_tokens_); cf(d_positions_); cf(d_tree_mask_); cf(d_start_pos_);
     cf(d_x_); cf(d_norm_); cf(d_q_); cf(d_k_); cf(d_v_); cf(d_agate_); cf(d_attn_);
     cf(d_o_); cf(d_act_); cf(d_taps_); cf(d_logits_); cf(d_split_buf_);
-    cf(d_xq_); cf(d_dx_); cf(d_sx_); cf(d_best_); cf(d_pkt_); cf(d_logit_mask_);
+    cf(d_xq_); cf(d_dx_); cf(d_sx_); cf(d_best_); cf(d_pkt_); cf(d_logit_mask_); cf(d_penalties_);
+    d_penalties_cap_ = 0;
+    h_penalties_.clear();
     d_logit_mask_words_ = 0;
     h_logit_mask_.clear();
     auto cfh = [](auto*& p) { if (p) { cudaFreeHost(p); p = nullptr; } };
@@ -729,6 +731,73 @@ void MuseEngine::promote_tree_fork(int pos, int src_row, int dst_row, bool has_t
     }
 }
 
+bool MuseEngine::penalize(
+    const SamplingParams& params, const std::vector<int32_t>& prompt, const std::vector<int32_t>& answer, const std::vector<int32_t>& rows)
+{
+    const bool first = answer.empty();
+    if (first) said_n_ = 0;
+    PenaltyCmd cmd{params.repetition_penalty, params.presence_penalty, params.frequency_penalty, -1,
+                   static_cast<int32_t>(answer.size() - said_n_), static_cast<int32_t>(rows.size() / 2)};
+    std::vector<int32_t> words;
+    if (first) {
+        if (params.repetition_penalty != 1.0f) words = prompt;
+        cmd.n_prompt = static_cast<int32_t>(words.size());
+    }
+    words.insert(words.end(), answer.begin() + said_n_, answer.end());
+    words.insert(words.end(), rows.begin(), rows.end());
+    said_n_ = answer.size();
+    if (comm_.is_distributed()) {
+        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Penalize))) return false;
+        if (!comm_.bcast_step(&cmd, sizeof(cmd))) return false;
+        if (!comm_.bcast_step(words.data(), words.size() * sizeof(int32_t))) return false;
+    }
+    penalize_rows(cmd, words.data());
+    return true;
+}
+
+void MuseEngine::penalize_rows(const PenaltyCmd& cmd, const int32_t* words) {
+    if (cmd.n_prompt >= 0) said_.clear();
+    for (int i = 0; i < cmd.n_prompt; ++i) said_[*words++]; // 0 times in the answer
+    for (int i = 0; i < cmd.n_said; ++i) ++said_[*words++];
+
+    std::vector<kernels::TokenPenalty>& list = h_penalties_;
+    list.clear();
+    auto add = [&](int row, int32_t tok, int times) {
+        int loc = tok - weights_.vocab_off;
+        if (weights_.vocab_block16 && weights_.world_size > 1) {
+            const int block = tok >> 4;
+            loc = block % weights_.world_size == weights_.rank ? (block / weights_.world_size) * 16 + (tok & 15) : -1;
+        }
+        if (loc < 0 || loc >= weights_.vocab_loc) return; // another rank's
+        const float sub = times > 0 ? cmd.presence + cmd.frequency * static_cast<float>(times) : 0.0f;
+        if (cmd.repetition != 1.0f || sub != 0.0f) list.push_back({row, loc, cmd.repetition, sub});
+    };
+    // Row r stands for the answer plus the drafted words that lead to it. Words that are drafted nowhere count the same in every row.
+    std::vector<int32_t> drafted;
+    for (int r = 0; r < cmd.n_rows; ++r) if (words[2 * r] >= 0) drafted.push_back(words[2 * r + 1]);
+    std::sort(drafted.begin(), drafted.end());
+    drafted.erase(std::unique(drafted.begin(), drafted.end()), drafted.end());
+    for (const auto& [tok, times] : said_) if (!std::binary_search(drafted.begin(), drafted.end(), tok)) add(0, tok, times);
+    const int n_all = static_cast<int>(list.size());
+    for (int r = 0; r < cmd.n_rows; ++r) {
+        for (int32_t tok : drafted) {
+            const auto it = said_.find(tok);
+            int times = it != said_.end() ? it->second : 0;
+            for (int up = r; words[2 * up] >= 0; up = words[2 * up]) times += words[2 * up + 1] == tok;
+            if (times > 0 || it != said_.end()) add(r, tok, times);
+        }
+    }
+    if (list.empty()) return;
+
+    if (d_penalties_cap_ < list.size()) {
+        if (d_penalties_) { cudaFree(d_penalties_); d_penalties_ = nullptr; }
+        d_penalties_cap_ = list.size() * 2;
+        MUSE_CUDA_CHECK(cudaMalloc(&d_penalties_, d_penalties_cap_ * sizeof(kernels::TokenPenalty)));
+    }
+    MUSE_CUDA_CHECK(cudaMemcpyAsync(d_penalties_, list.data(), list.size() * sizeof(kernels::TokenPenalty), cudaMemcpyHostToDevice, stream_));
+    kernels::apply_token_penalties(d_logits_, d_penalties_, n_all, static_cast<int>(list.size()) - n_all, cmd.n_rows, weights_.vocab_loc, stream_);
+}
+
 // ============================================================================
 // Rank 0 Main Generate Loop: Prefix Cache + Chunked Prefill + Adaptive DFlash2
 // ============================================================================
@@ -827,6 +896,7 @@ bool MuseEngine::generate(
     int pos = reuse;
     const bool has_logit_mask = static_cast<bool>(params.logit_mask_fn);
     const bool use_df = dflash2_.active() && opts_.enable_dflash2 && !has_logit_mask;
+    const bool has_penalty = params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f;
 
     const int df_win = use_df ? dflash_weights_.cfg.sliding_window : 0;
     while (pos < p_len) {
@@ -867,6 +937,7 @@ bool MuseEngine::generate(
 
     // Sample first generated token!
     std::vector<int32_t> sampled;
+    if (has_penalty && !penalize(params, prompt_tokens, res.tokens, {-1, 0})) return control_error();
     if (has_logit_mask && !apply_logit_mask(res.tokens, params)) return control_error();
     if (comm_.is_distributed()) {
         if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
@@ -960,6 +1031,7 @@ bool MuseEngine::generate(
                 }
                 dflash2_.commit_taps(d_taps_, 1, stream_);
             }
+            if (has_penalty && !penalize(params, prompt_tokens, res.tokens, {-1, 0})) return control_error();
             if (has_logit_mask && !apply_logit_mask(res.tokens, params)) return control_error();
             if (comm_.is_distributed()) {
                 if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
@@ -1046,6 +1118,13 @@ bool MuseEngine::generate(
             use_tree_now ? ver_pos.data() : nullptr,
             M, pos, M, use_df,
             use_tree_now ? tree_mask.data() : nullptr);
+
+        if (has_penalty) {
+            std::vector<int32_t> rows{-1, 0}; // row 0 follows cur_tok, which is in the answer already
+            for (int j = 1; j <= main_depth; ++j) { rows.push_back(j - 1); rows.push_back(ver_tokens[j]); }
+            for (int f = 0; f < num_forks; ++f)   { rows.push_back(fork_at[f]); rows.push_back(ver_tokens[fork_node[f]]); }
+            if (!penalize(params, prompt_tokens, res.tokens, rows)) return control_error();
+        }
 
         // Sample target predictions for main-chain rows `0 .. main_depth`!
         if (comm_.is_distributed()) {
@@ -1231,6 +1310,14 @@ bool MuseEngine::run_worker_loop(std::string* err) {
             h_logit_mask_.resize(nw);
             if (nw > 0 && !comm_.bcast_ctrl(h_logit_mask_.data(), static_cast<size_t>(nw) * sizeof(uint64_t))) return false;
             apply_logit_mask_words(h_logit_mask_.data(), nw);
+            continue;
+        }
+        if (op == CtrlOp::Penalize) {
+            PenaltyCmd cmd{};
+            if (!comm_.bcast_step(&cmd, sizeof(cmd))) return false;
+            tok_buf.resize(static_cast<size_t>(std::max(cmd.n_prompt, 0)) + cmd.n_said + 2 * static_cast<size_t>(cmd.n_rows));
+            if (!comm_.bcast_step(tok_buf.data(), tok_buf.size() * sizeof(int32_t))) return false;
+            penalize_rows(cmd, tok_buf.data());
             continue;
         }
         if (op == CtrlOp::Sample) {

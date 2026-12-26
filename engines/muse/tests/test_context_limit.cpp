@@ -2,6 +2,7 @@
 // Every KV row it asks for must lie inside the cache, for long prompts, long answers and draft rounds with tree forks.
 //   g++ -std=c++17 -I engines/muse/include -I <cuda>/include engines/muse/tests/test_context_limit.cpp
 //       -Wl,--unresolved-symbols=ignore-all -no-pie -o /tmp/t && /tmp/t
+// test_penalties.cpp includes this file with OWN_MODEL set and brings a model that picks words.
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -22,10 +23,13 @@ cudaError_t cudaGetStreamDeviceId(cudaStream_t) { return cudaSuccess; }
 
 namespace muse {
 bool kernels::fp8_prefill_enabled() { return false; }
+#ifndef OWN_MODEL
 void kernels::embed_and_rms_norm(const LinearWeight&, const int32_t*, __nv_bfloat16*, int, float, cudaStream_t) {}
+#endif
 void kernels::rms_norm_bf16(const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, int, float, cudaStream_t, int8_t*, float*, float*, int, bool) {}
 void kernels::fused_qkva_forward(const LinearWeight&, const LinearWeight&, const LinearWeight&, const LinearWeight&, const __nv_bfloat16*,
     __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, int, cudaStream_t, const int8_t*, const float*, const float*, int) {}
+#ifndef OWN_MODEL
 void kernels::qk_norm_rope_kv_store(__nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*,
     const int32_t*, int start_pos, __nv_bfloat16*, __nv_bfloat16*, int M, int, int, int, int kv_cap, bool is_sliding, float, cudaStream_t, const int32_t*) {
     g_last_row = std::max(g_last_row, start_pos + M - 1);
@@ -33,14 +37,17 @@ void kernels::qk_norm_rope_kv_store(__nv_bfloat16*, const __nv_bfloat16*, const 
 }
 void kernels::gated_gqa_attention(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, float*, int, int, int, int,
     int, int, int, bool, bool, float, cudaStream_t, const uint32_t*, int, const int32_t*, int, const int32_t*) {}
+#endif
 void kernels::quantize_bf16_to_q8(const __nv_bfloat16*, int8_t*, float*, float*, int, int, int, cudaStream_t) {}
 void kernels::linear_forward(const LinearWeight&, const __nv_bfloat16*, __nv_bfloat16*, int, cudaStream_t, const int8_t*, const float*, const float*, int, bool) {}
 void kernels::fused_gate_up_swiglu_forward(const LinearWeight&, const LinearWeight&, const __nv_bfloat16*, __nv_bfloat16*, int, cudaStream_t,
     const int8_t*, const float*, const float*, int, bool, bool, int8_t*, float*, float*, int) {}
+#ifndef OWN_MODEL
 void kernels::lm_head_forward_f32(const LinearWeight&, const __nv_bfloat16*, float*, int, float, float, cudaStream_t, const int8_t*, const float*, const float*, int) {}
 void kernels::sample_shard_rows(const float*, int M, int, int, float, uint64_t, int, int, float, float, TopKCand* best, RowFilterPacket*, cudaStream_t, int, int) {
     for (int r = 0; r < M; ++r) best[r] = {1.0f, 5};
 }
+#endif
 void comm::DirectComm::allreduce_sandwich_norm_bf16(const __nv_bfloat16*, __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, __nv_bfloat16*, int, int, float, float,
     cudaStream_t, int8_t*, float*, float*, int, bool) {}
 bool comm::DirectComm::ring_bulk_ok() const noexcept { return false; }
@@ -51,11 +58,13 @@ void DFlash2Runtime::reset_active_vocab() {}
 void DFlash2Runtime::note_token(int32_t) {}
 void DFlash2Runtime::note_tokens(const int32_t*, int) {}
 void DFlash2Runtime::commit_taps(const __nv_bfloat16*, int n, cudaStream_t) { kv_len_ += n; }
+#ifndef OWN_MODEL
 void DFlash2Runtime::propose(int32_t, int depth, float, float, uint64_t, int, std::vector<int32_t>& ids, std::vector<int32_t>* alt, std::vector<float>* m, cudaStream_t) {
     ids.assign(depth, 5);
     if (alt) alt->assign(depth, 6);
     if (m) m->assign(depth, 0.1f);
 }
+#endif
 void AdaptiveDraftController::reset(int, bool) {}
 int  AdaptiveDraftController::try_prompt_lookup(const std::vector<int32_t>&, int, std::vector<int32_t>&) { return 0; }
 int  AdaptiveDraftController::choose_depth(int rem, bool) const { return std::min(15, rem - 1); }
@@ -68,6 +77,7 @@ void AdaptiveDraftController::observe_ar(double) {}
 void AdaptiveDraftController::observe_spec(int, int, double, double, bool, bool) {}
 }  // namespace muse
 
+#ifndef OWN_MODEL
 int main() {
     using namespace muse;
     alignas(MuseEngine) static char mem[sizeof(MuseEngine)];
@@ -119,3 +129,4 @@ int main() {
     std::fflush(stdout);
     std::_Exit(g_fail != 0);
 }
+#endif

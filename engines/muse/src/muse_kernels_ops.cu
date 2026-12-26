@@ -1800,6 +1800,12 @@ __global__ void __launch_bounds__(256, 4) k_apply_logit_mask_f32(
     }
 }
 
+__global__ void k_apply_token_penalties(float* logits, const TokenPenalty* entries, int n, int n_all, int M, int vocab_loc)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) apply_token_penalty(logits, entries, i, n_all, M, vocab_loc);
+}
+
 // 1 CTA (256 threads) per row: computes local best (greedy or Gumbel-Max) + optional top-64 packet!
 __global__ void __launch_bounds__(256, 2) k_sample_shard_rows(
     const float*     __restrict__ logits,
@@ -2438,6 +2444,13 @@ void apply_logit_mask_f32(
     if (!d_logits || !d_allowed_bits || vocab_loc <= 0) return;
     k_apply_logit_mask_f32<<<(vocab_loc + 255) / 256, 256, 0, stream>>>(
         d_logits, d_allowed_bits, vocab_loc, vocab_off, vocab_size, vocab_b16_ws, vocab_b16_rank);
+}
+
+void apply_token_penalties(float* d_logits, const TokenPenalty* d_entries, int n_all, int n_rows, int M, int vocab_loc, cudaStream_t stream)
+{
+    const int n = n_all * M + n_rows;
+    if (n <= 0) return;
+    k_apply_token_penalties<<<(n + 255) / 256, 256, 0, stream>>>(d_logits, d_entries, n, n_all, M, vocab_loc);
 }
 
 void sample_shard_rows(

@@ -15,6 +15,7 @@ bool comm::DirectComm::allgather_small(const void* src, void* dst, size_t n) {
     return true;
 }
 void kernels::apply_logit_mask_f32(float*, const uint64_t*, int, int, int, cudaStream_t, int, int) {}
+void kernels::apply_token_penalties(float*, const TokenPenalty*, int, int, int, int, cudaStream_t) {}
 }
 
 // DirectComm::alive(), by its symbol so that this also builds where the class doesn't have it.
@@ -34,19 +35,24 @@ int main() {
     uint64_t mask[16];
     e.d_logit_mask_ = mask;
     e.d_logit_mask_words_ = 16;
+    static kernels::TokenPenalty penalties[256];
+    e.d_penalties_ = penalties;
+    e.d_penalties_cap_ = 256;
     e.weights_.cfg.vocab_size = 1000;
+    e.weights_.vocab_loc = 1000;
     e.weights_.cfg.num_layers = 1;
     e.weights_.layers.resize(1);
     e.d_k_cache_.resize(1);
     e.d_v_cache_.resize(1);
     e.dflash2_.weights_ = &e.dflash_weights_;
     const std::vector<int32_t> input(520, 3);
-    for (int world : {1, 2, 4}) for (int mode : {0, 1, 2}) {
+    for (int world : {1, 2, 4}) for (int mode : {0, 1, 2, 3, 4, 5}) { // plain, drafts, mask; then the same with penalties
         e.comm_.world_size_ = e.opts_.world_size = world;
-        e.dflash2_.initialized_ = g_forks = (mode == 1);
+        e.dflash2_.initialized_ = g_forks = (mode % 3 == 1);
         SamplingParams sp;
         sp.max_tokens = 12;
-        if (mode == 2) sp.logit_mask_fn = [](const auto&, auto& bits) { bits.assign(16, ~0ULL); };
+        if (mode >= 3) { sp.repetition_penalty = 1.2f; sp.presence_penalty = 0.5f; }
+        if (mode % 3 == 2) sp.logit_mask_fn = [](const auto&, auto& bits) { bits.assign(16, ~0ULL); };
         int total = 0, missed = 0;
         for (fail_at = 0; fail_at <= total; ++fail_at) {
             calls = later_gathers = 0;

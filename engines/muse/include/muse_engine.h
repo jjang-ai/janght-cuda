@@ -3,6 +3,7 @@
 #include "muse_comm.h"
 #include "muse_config.h"
 #include "muse_dflash2.h"
+#include "muse_kernels.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -46,6 +47,9 @@ struct SamplingParams {
     // fills `allowed_bitset` with `(vocab_size + 63) / 64` 64-bit words (bit `id == 1` => allowed;
     // empty bitset => skip masking for this step). Disables DFlash2 drafting when set; zero overhead when empty.
     std::function<void(const std::vector<int32_t>& generated, std::vector<uint64_t>& allowed_bitset)> logit_mask_fn;
+    float    repetition_penalty = 1.0f; // 0.01 to 100; 1 = off. Words of the prompt and the answer
+    float    presence_penalty   = 0.0f; // words of the answer only
+    float    frequency_penalty  = 0.0f;
 };
 
 struct GenerateResult {
@@ -74,6 +78,7 @@ enum class CtrlOp : uint32_t {
     TreePromote  = 7,
     TruncateKv   = 8,
     ApplyLogitMask = 9,
+    Penalize     = 10,
     Shutdown     = 99,
 };
 
@@ -137,6 +142,18 @@ private:
     // Apply optional constrained-decoding allowed bitset to `d_logits_` (row 0) before `sample_rows`.
     bool apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params);
     void apply_logit_mask_words(const uint64_t* h_words, size_t n_words);
+
+    // Repetition / presence / frequency penalties on the first `n_rows` rows of `d_logits_`. Every rank counts the words itself, so only new ones are sent.
+    struct PenaltyCmd {
+        float   repetition, presence, frequency;
+        int32_t n_prompt;   // -1 = same answer as last time; else a new answer starts and this many prompt words follow
+        int32_t n_said;     // then the words added to the answer since last time
+        int32_t n_rows;     // then, for each row, the row it continues (-1 = the answer itself) and the drafted word it adds
+    };
+    // False when a message to the other ranks is lost.
+    bool penalize(const SamplingParams& params, const std::vector<int32_t>& prompt, const std::vector<int32_t>& answer,
+                  const std::vector<int32_t>& rows);
+    void penalize_rows(const PenaltyCmd& cmd, const int32_t* words);
 
     // On Tree Verify hit: promote fork KV slot & tap row (`src_row -> dst_row`) cleanly across all layers.
     void promote_tree_fork(int pos, int src_row, int dst_row, bool has_taps);
@@ -219,6 +236,12 @@ private:
     uint64_t*             d_logit_mask_       = nullptr;
     size_t                d_logit_mask_words_ = 0;
     std::vector<uint64_t> h_logit_mask_;
+    // Penalties: how often each word is in the answer (0 = prompt only), how much of the answer is counted, and the GPU list
+    std::unordered_map<int32_t, int32_t> said_;
+    size_t                 said_n_          = 0;
+    kernels::TokenPenalty* d_penalties_     = nullptr;
+    size_t                 d_penalties_cap_ = 0;
+    std::vector<kernels::TokenPenalty> h_penalties_;
 };
 
 } // namespace muse

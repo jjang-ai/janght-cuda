@@ -115,6 +115,22 @@ class RequestParams(FrontEndCase):
         self.assertEqual(self.post("/v1/chat/completions", {**CHAT, "top_p": 0.5, "top_k": 7, "max_tokens": 9})[0], 200)
         self.assertEqual([self.payload[k] for k in ("top_p", "top_k", "max_tokens")], [0.5, 7, 9])
 
+    def test_penalties(self):
+        names = ("repetition_penalty", "presence_penalty", "frequency_penalty")
+        for path, body in PATHS.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, {**body, **dict(zip(names, (1.25, 0.5, -2)))})[0], 200)
+                self.assertEqual([self.payload[k] for k in names], [1.25, 0.5, -2])
+                self.assertEqual(self.post(path, {**body, "presence_penalty": None})[0], 200)
+                self.assertFalse(set(names) & set(self.payload))
+                self.assertEqual(self.post(path, {**body, "repetition_penalty": 0})[0], 200) # off, as before
+                for key, bad in (("repetition_penalty", -1), ("repetition_penalty", 0.005), ("repetition_penalty", 101), ("repetition_penalty", 1e-40),
+                                 ("repetition_penalty", "1.3"), ("presence_penalty", True), ("presence_penalty", 2.00000001), ("presence_penalty", 2.5),
+                                 ("frequency_penalty", -3), ("frequency_penalty", "lots")):
+                    status, raw = self.post(path, {**body, key: bad})
+                    self.assertEqual(status, 400)
+                    self.assertIn(key, raw)
+
 
 if __name__ == "__main__":
     unittest.main()

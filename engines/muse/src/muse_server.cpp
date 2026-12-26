@@ -116,6 +116,17 @@ static double extract_num(const std::string& body, const std::string& key, doubl
     return (ep == p) ? def : v;
 }
 
+// A JSON number within [lo, hi], compared before it is rounded to float. False for anything else, a number in quotes included.
+static bool read_num_in(const std::string& s, size_t i, double lo, double hi, float& out) {
+    const size_t end = std::min(s.find_first_not_of("0123456789+-.eE", i), s.size());
+    if (i >= end || (s[i] != '-' && (s[i] < '0' || s[i] > '9'))) return false;
+    char* stop = nullptr;
+    const double v = std::strtod(s.c_str() + i, &stop);
+    if (stop != s.c_str() + end || (v != 0.0 && !(v >= lo && v <= hi))) return false; // 0 = off
+    out = static_cast<float>(v);
+    return true;
+}
+
 static bool extract_bool(const std::string& body, const std::string& key, bool def) {
     size_t k = body.find("\"" + key + "\"");
     if (k == std::string::npos) return def;
@@ -341,6 +352,24 @@ int main(int argc, char** argv) {
             sp.top_p       = static_cast<float>(field_num("top_p", 0.95));
             sp.min_p       = static_cast<float>(field_num("min_p", 0.0));
             sp.seed        = static_cast<uint64_t>(field_num("seed", 42));
+            // null means the default. Below 0.01 a repetition penalty can overflow the scores.
+            std::string bad_penalty;
+            auto read_penalty = [&](const char* key, double lo, double hi, float& v) {
+                auto it = top_fields.find(key);
+                if (it == top_fields.end() || body.compare(it->second.first, 4, "null") == 0 || read_num_in(body, it->second.first, lo, hi, v)) return;
+                char msg[120];
+                std::snprintf(msg, sizeof(msg), "%s must be a number from %g to %g%s", key, lo, hi, lo > 0 ? ", or 0 for off" : "");
+                bad_penalty = msg;
+            };
+            read_penalty("repetition_penalty", 0.01, 100, sp.repetition_penalty);
+            if (sp.repetition_penalty == 0.0f) sp.repetition_penalty = 1.0f;
+            read_penalty("presence_penalty", -2, 2, sp.presence_penalty);
+            read_penalty("frequency_penalty", -2, 2, sp.frequency_penalty);
+            if (!bad_penalty.empty()) {
+                send_str(cfd, http_json(400, "Bad Request", "{\"error\":\"" + bad_penalty + "\"}"));
+                ::close(cfd);
+                continue;
+            }
             sp.draw_scale  = static_cast<float>(field_num("draw_scale", 0.7));
             sp.ignore_eos  = field_bool("ignore_eos", false);
 
