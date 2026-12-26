@@ -306,6 +306,17 @@ probe_host_for_bind() {
     esac
 }
 
+# Something that already listens on the port would answer our health check, so READY could mean another server.
+refuse_taken_port() {
+    local host; host="$(probe_host_for_bind "$1")"; host="${host#[}"; host="${host%]}"
+    local rc=0; timeout 2 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "${host}" "${1##*:}" 2>/dev/null || rc=$?
+    # 124: no answer in time. A free port refuses at once, so this one has a server that is too busy to accept.
+    if [ "${rc}" -eq 0 ] || [ "${rc}" -eq 124 ]; then
+        echo "ERROR: Something already listens on $1. Stop it, or pass another --port." >&2
+        return 1
+    fi
+}
+
 # Strip leading/trailing whitespace (janght-serve trims keys the same way).
 trim_ws() {
     local v="$1"
@@ -540,6 +551,7 @@ cmd_start() {
         echo "ERROR: Previous worker record still present. Run stop first." >&2
         return 1
     fi
+    refuse_taken_port "${bind}" || return 1
 
     mkdir -p "$(dirname "${PID_FILE}")" "$(dirname "${LOG_FILE}")" "$(dirname "${ARGS_FILE}")"
     # May contain --api-key: keep it readable by the owner only. Recreate the
