@@ -6088,6 +6088,7 @@ janght_rc_t Engine::submit_impl(
     sl.request_id = params.request_id;
     sl.cache_salt_hash = opts.cache_salt_hash;
     sl.last_used_tick = ++tick_counter_;
+    sl.admitted_tick = sl.last_used_tick;
     sl.params = params;
     sl.samp_ext = samp_ext;
     if (sl.samp_ext.repetition_penalty <= 0.0f) sl.samp_ext.repetition_penalty = 1.0f;
@@ -6505,12 +6506,25 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         emitted_tokens_total_.fetch_add(1);
     };
 
-    // 1. Prioritize any slot currently in Prefill (chunked up to max_prefill_chunk_ tokens!) unless `answer` interleaves decode
+    // Read the oldest prompt to completion, allowing one short prompt between pieces.
     int pf_slot = -1;
-    for (int i = 0; i < static_cast<int>(slots_.size()) && !answer; ++i) {
-        if (slots_[i].state == SlotState::Prefill) { pf_slot = i; break; }
+    for (int i = 0; !answer && i < static_cast<int>(slots_.size()); ++i) {
+        const auto& sl = slots_[i];
+        if (sl.state != SlotState::Prefill) continue;
+        if (pf_slot < 0 || sl.admitted_tick < slots_[pf_slot].admitted_tick) pf_slot = i;
     }
     if (pf_slot >= 0) {
+        int short_slot = -1;
+        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+            const auto& sl = slots_[i];
+            if (i == pf_slot || sl.state != SlotState::Prefill) continue;
+            if (sl.cache_breakpoint > sl.prefill_done && sl.cache_breakpoint < sl.prompt_len) continue;
+            const int left = sl.prompt_len - sl.prefill_done;
+            if (left && prefill_piece(sl.prefill_done, sl.prompt_len) != left) continue;
+            if (short_slot < 0 || sl.admitted_tick < slots_[short_slot].admitted_tick) short_slot = i;
+        }
+        if (short_slot >= 0 && slots_[pf_slot].admitted_tick == last_prefill_tick_) pf_slot = short_slot;
+        last_prefill_tick_ = slots_[pf_slot].admitted_tick;
         auto& sl = slots_[pf_slot];
         const bool exact_replay = (sl.prefill_done == sl.prompt_len && !sl.exact_replay_h.empty());
         bool is_final_chunk = exact_replay;
@@ -6562,7 +6576,8 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
             const int32_t* nxt_tok = nullptr;
             int32_t nxt_prev3[3] = {kEngramPadTokenId, kEngramPadTokenId, kEngramPadTokenId};
             int nxt_pos = 0, nxt_M = 0;
-            if (!is_final_chunk) {
+            // Another prompt would overwrite the single Engram look-ahead buffer.
+            if (!is_final_chunk && short_slot < 0) {
                 nxt_pos = start_pos + chunk;
                 const int nxt_end = (sl.cache_breakpoint > nxt_pos && sl.cache_breakpoint < sl.prompt_len)
                                         ? sl.cache_breakpoint : sl.prompt_len;
