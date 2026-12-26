@@ -5039,7 +5039,7 @@ void DsparkDrafter::draft_block_batch(
                 }
                 if (any_local) CUDA_CHECK(cudaStreamSynchronize(stream));
                 const size_t me_bytes = static_cast<size_t>(B) * kDsparkMarkovRank * sizeof(uint16_t);
-                comm.allgather_small(h_send_batch, h_all_batch, me_bytes);
+                if (!comm.allgather_small(h_send_batch, h_all_batch, me_bytes)) die("DSpark Markov allgather failed");
                 for (int b = 0; b < B; ++b) {
                     if (h_mk_state_pin_->active[b] && j < seg_k[b]) {
                         std::memcpy(h_dst_batch[b], h_all_batch[owners[b]][b],
@@ -5062,7 +5062,7 @@ void DsparkDrafter::draft_block_batch(
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             DsparkPinnedCand all_c[comm::kMaxWorld * kMaxBatchSlots]{};
-            comm.allgather_small(h_cand_pin_, all_c, static_cast<size_t>(B) * sizeof(DsparkPinnedCand));
+            if (!comm.allgather_small(h_cand_pin_, all_c, static_cast<size_t>(B) * sizeof(DsparkPinnedCand))) die("DSpark Markov allgather failed");
             for (int b = 0; b < B; ++b) {
                 if (!h_mk_state_pin_->active[b] || j >= seg_k[b]) continue;
                 DsparkPinnedCand win = all_c[b];
@@ -7289,7 +7289,7 @@ int DsparkDrafter::draft_block_uma_ext(
                                                kDsparkMarkovRank * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
                 }
-                comm.allgather_small(h_s, h_a, kDsparkMarkovRank * sizeof(uint16_t));
+                if (!comm.allgather_small(h_s, h_a, kDsparkMarkovRank * sizeof(uint16_t))) die("DSpark Markov allgather failed");
                 CUDA_CHECK(cudaMemcpyAsync(d_me_vec_, h_a[owner], kDsparkMarkovRank * sizeof(uint16_t),
                                            cudaMemcpyHostToDevice, stream));
             }
@@ -7307,7 +7307,7 @@ int DsparkDrafter::draft_block_uma_ext(
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             DsparkPinnedCand all_c[comm::kMaxWorld]{};
-            comm.allgather_small(h_cand_pin_, all_c, sizeof(DsparkPinnedCand));
+            if (!comm.allgather_small(h_cand_pin_, all_c, sizeof(DsparkPinnedCand))) die("DSpark Markov allgather failed");
             DsparkPinnedCand win = all_c[0];
             const float conf0 = win.conf; // Rank 0 exact IEEE-754 float -> 100% rank-identical decision!
             for (int p = 1; p < comm.world_size(); ++p) {

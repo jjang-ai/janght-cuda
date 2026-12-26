@@ -5151,8 +5151,10 @@ void Engine::sample_rows_batch(
                             256ULL * sizeof(kernels::RadixBin));
             }
             if (comm_.is_distributed()) {
-                comm_.allgather_small(pack_loc.data(), h_all_bins.data(),
-                                      static_cast<size_t>(n_act) * 256ULL * sizeof(kernels::RadixBin));
+                if (!comm_.allgather_small(pack_loc.data(), h_all_bins.data(),
+                                      static_cast<size_t>(n_act) * 256ULL * sizeof(kernels::RadixBin))) {
+                    die("Rank %d: sampling allgather failed", weights_.rank);
+                }
                 for (int a = 0; a < n_act; ++a) {
                     const int m = act_rows[a];
                     for (int b = 0; b < 256; ++b) {
@@ -5265,7 +5267,9 @@ void Engine::sample_rows_batch(
             }
         } else {
             kernels::FilterProbStat all_ps[comm::kMaxWorld * kMaxVerifyRows]{};
-            comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
+            if (!comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat))) {
+                die("Rank %d: sampling allgather failed", weights_.rank);
+            }
             for (int i = 0; i < n_rows; ++i) {
                 double s_gt = 0.0, s_eq = 0.0;
                 uint32_t c_eq = 0u;
@@ -5336,7 +5340,9 @@ void Engine::sample_rows_batch(
 
         kernels::FilterProbStat all_ps[comm::kMaxWorld * kMaxVerifyRows]{};
         if (comm_.is_distributed()) {
-            comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
+            if (!comm_.allgather_small(loc_ps, all_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat))) {
+                die("Rank %d: sampling allgather failed", weights_.rank);
+            }
         } else {
             std::memcpy(all_ps, loc_ps, static_cast<size_t>(n_rows) * sizeof(kernels::FilterProbStat));
         }
@@ -5382,7 +5388,9 @@ void Engine::sample_rows_batch(
         for (int i = 0; i < n_rows; ++i) h_out_tokens[i] = local_c[i].token_id;
     } else {
         kernels::ShardSampleCand all_c[comm::kMaxWorld * kMaxVerifyRows]{};
-        comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand));
+        if (!comm_.allgather_small(local_c, all_c, static_cast<size_t>(n_rows) * sizeof(kernels::ShardSampleCand))) {
+            die("Rank %d: sampling allgather failed", weights_.rank);
+        }
         for (int i = 0; i < n_rows; ++i) {
             kernels::ShardSampleCand best = all_c[i];
             for (int r = 1; r < comm_.world_size(); ++r) {
