@@ -68,16 +68,19 @@ case "$CMD" in
     exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;
   restart|reload)
-    bash "$ROOT_DIR/scripts/stop_cluster.sh" || true
     if [[ $# -gt 0 ]]; then
       printf '%q ' "$@" > "$ROOT_DIR/.last_start_args"
-      exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     elif [[ -f "$ROOT_DIR/.last_start_args" ]]; then
       eval "set -- $(cat "$ROOT_DIR/.last_start_args")"
-      exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
-    else
-      exec bash "$ROOT_DIR/scripts/start_cluster.sh"
     fi
+    # Stop the cluster that will be started, not the default one
+    stop_args=() prev=""
+    for arg in "$@"; do
+      if [[ "$prev" == --fleet ]]; then stop_args=(--fleet "$arg"); fi
+      prev="$arg"
+    done
+    bash "$ROOT_DIR/scripts/stop_cluster.sh" ${stop_args[@]+"${stop_args[@]}"} || true
+    exec bash "$ROOT_DIR/scripts/start_cluster.sh" "$@"
     ;;
   stop|down)
     exec bash "$ROOT_DIR/scripts/stop_cluster.sh" "$@"

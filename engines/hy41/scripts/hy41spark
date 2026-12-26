@@ -81,15 +81,20 @@ case "$CMD" in
     ;;
 
   stop)
+    failed=0
     for ((i=0; i<TP; i++)); do
       h="${HOSTS[$i]}"
       if [[ $i -eq 0 ]]; then
         pkill -x hy41_serve 2>/dev/null || true
         pkill -x hy41_bench 2>/dev/null || true
       else
-        ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true" || true
+        if ! ssh -n "$h" "pkill -x hy41_worker 2>/dev/null || true"; then
+          echo "Could not confirm stop on $h" >&2
+          failed=1
+        fi
       fi
     done
+    [[ "$failed" == 0 ]] || exit 1
     echo "[hy41spark] Stopped all TP=$TP ranks."
     ;;
 

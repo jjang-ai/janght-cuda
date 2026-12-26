@@ -4,6 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FLEET_CONF="${FLEET_CONF:-$ROOT_DIR/fleet.conf}"
 
+if [[ $# -gt 0 ]]; then
+  if [[ $# -ne 2 || "$1" != --fleet || ! -f "${2:-}" ]]; then
+    echo "Expected --fleet <existing fleet file>" >&2
+    exit 1
+  fi
+  FLEET_CONF="$2"
+fi
+
 if [[ ! -f "$FLEET_CONF" ]]; then
   echo "Missing $FLEET_CONF" >&2
   exit 1
