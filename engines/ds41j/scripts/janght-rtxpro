@@ -400,6 +400,9 @@ cmd_start() {
                     profile="$([[ "${ngpu}" -ge 4 ]] && echo "4x-3.0" || echo "2x-3.0")"
                 fi
             fi
+        else
+            echo "ERROR: --model must name an existing directory or .ds41j file: ${model_arg}" >&2
+            exit 2
         fi
     fi
 

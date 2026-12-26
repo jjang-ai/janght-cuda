@@ -421,6 +421,9 @@ cmd_start() {
             [[ -f "${model_arg}/tokenizer.json" ]] && tokenizer="${tokenizer:-${model_arg}/tokenizer.json}"
             [[ -d "${model_arg}/engram" && "${engram_dir}" == "${ENGRAM_DIR_DEFAULT}" ]] && engram_dir="${model_arg}/engram"
             [[ -z "${model_name}" ]] && model_name="$(basename "${model_arg}")"
+        else
+            echo "ERROR: --model must name an existing directory or .ds41j file: ${model_arg}" >&2
+            exit 2
         fi
     fi
 
