@@ -1,4 +1,5 @@
-"""Linux CPU test. Packing into the model's own folder must leave its tokenizer and config alone."""
+"""Linux CPU test. Packing into the model's own folder must leave its tokenizer and config alone,
+and a failed copy of them must not end as a finished pack."""
 import json
 from pathlib import Path
 import struct
@@ -26,4 +27,14 @@ with tempfile.TemporaryDirectory() as folder:
         for name in names:
             for where in (model, out):
                 assert (where / name).read_text() == f'{{"file": "{name}"}}', f"{where / name} was damaged"
+    # A full disk: no "DONE" with an empty or cut tokenizer.
+    out = tmp / "full"
+    out.mkdir()
+    (out / "tokenizer.json").symlink_to("/dev/full")
+    run = sp.run([packer, "--model", model, "--out", out, "--tp", "1"], text=True, capture_output=True)
+    assert run.returncode and "DONE" not in run.stdout and "tokenizer.json" in run.stderr, run.stdout + run.stderr
+    # An empty file is copied as it is.
+    (model / "generation_config.json").write_text("")
+    run = sp.run([packer, "--model", model, "--out", tmp / "empty", "--tp", "1"], text=True, capture_output=True)
+    assert run.returncode == 0 and (tmp / "empty/generation_config.json").stat().st_size == 0, run.stderr
 print("pack in model dir passed")

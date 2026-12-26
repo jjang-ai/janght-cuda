@@ -1418,18 +1418,17 @@ bool EngramStore::init(const EngramHashMeta& meta, const EngramConfig& cfg, std:
 
     size_t used_scale_bytes = 0;
     if (n_res_layers > 0 && total_scale_bytes > 0) {
-        bool sc_ok = true;
-        for (int l = 0; l < n_res_layers && sc_ok; ++l) {
+        for (int l = 0; l < n_res_layers; ++l) {
             const size_t nb = static_cast<size_t>(impl->files[l].s_nbytes);
             void* sp = ::mmap(nullptr, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (sp == MAP_FAILED) { sc_ok = false; break; }
+            if (sp == MAP_FAILED) { n_res_layers = l; break; }   // the other layer's scales stay on disk
 #ifdef MADV_HUGEPAGE
             ::madvise(sp, nb, MADV_HUGEPAGE);
 #endif
             impl->files[l].scale_ram = static_cast<uint8_t*>(sp);
             impl->files[l].scale_ram_bytes = nb;
         }
-        if (sc_ok) {
+        if (n_res_layers > 0) {
             // Parallel 8-thread sequential read of resident scale table(s)
             std::atomic<bool> io_fail{false};
             for (int l = 0; l < n_res_layers && !io_fail.load(); ++l) {

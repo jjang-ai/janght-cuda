@@ -859,8 +859,7 @@ int main(int argc, char** argv) {
         if (::lseek(rw.fd, 0, SEEK_SET) < 0) die("lseek(0) failed");
         write_all(rw.fd, &hdr, sizeof(hdr));
         write_all(rw.fd, rw.entries.data(), rw.entries.size() * sizeof(PackEntry));
-        ::fsync(rw.fd);
-        ::close(rw.fd);
+        if (::fsync(rw.fd) != 0 || ::close(rw.fd) != 0) die("Cannot finish writing %s", rw.path.c_str());
         std::printf("[ds41j_pack] Wrote %s: %u entries, %.2f GiB (O_DIRECT 4KiB aligned)\n",
                     rw.path.c_str(), hdr.num_entries, hdr.total_file_bytes / (1024.0 * 1024.0 * 1024.0));
     }
@@ -875,7 +874,9 @@ int main(int argc, char** argv) {
         if (::access(src.c_str(), R_OK) == 0) {
             std::ifstream in(src, std::ios::binary);
             std::ofstream out(dst, std::ios::binary);
-            out << in.rdbuf();
+            if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
+            out.close();
+            if (!out || in.bad()) die("Cannot copy %s to %s", src.c_str(), dst.c_str());
         }
     }
 

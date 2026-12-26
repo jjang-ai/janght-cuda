@@ -326,6 +326,11 @@ warn_if_open_bind() {
     fi
 }
 
+# Number of ranks a pack was made for: world_size in its header (PackHeader in ds41j_pack.h).
+pack_world_size() {
+    [[ -f "$1" ]] && od -An -tu4 -j16 -N4 "$1" 2>/dev/null | tr -d ' '
+}
+
 cmd_start() {
     local orig_args=("$@")
     local profile="auto" peer="" rank_hosts="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
@@ -396,11 +401,12 @@ cmd_start() {
         exec "${REPO_ROOT}/engines/kimi/k3spark" up ${pass[@]+"${pass[@]}"}
     fi
 
-    # Allow `--model` to point directly to a rank0.ds41j file OR an HF model directory
+    # Allow `--model` to point directly to a rank0.ds41j file, a pack directory OR an HF model directory
     if [[ -n "${model_arg}" ]]; then
         if [[ -f "${model_arg}" && "${model_arg}" == *.ds41j ]]; then
             pack="${pack:-${model_arg}}"
         elif [[ -d "${model_arg}" ]]; then
+            [[ -f "${model_arg}/rank0.ds41j" ]] && pack="${pack:-${model_arg}/rank0.ds41j}"
             [[ -f "${model_arg}/tokenizer.json" ]] && tokenizer="${tokenizer:-${model_arg}/tokenizer.json}"
             [[ -d "${model_arg}/engram" && "${engram_dir}" == "${ENGRAM_DIR_DEFAULT}" ]] && engram_dir="${model_arg}/engram"
             [[ -z "${model_name}" ]] && model_name="$(basename "${model_arg}")"
@@ -412,6 +418,15 @@ cmd_start() {
     else
         listen="${bind%:*}"
         port="${bind##*:}"
+    fi
+
+    # A given pack decides how many Sparks it needs
+    if [[ "${profile}" == "auto" && -n "${pack}" ]]; then
+        case "$(pack_world_size "${pack}")" in
+            1) profile="1x-1.4" ;;
+            2) profile="2x-3.0" ;;
+            4) profile="4x-native" ;;
+        esac
     fi
 
     # Auto-detect peer & RoCEv2 link topology if profile=auto or 2x-3.0
