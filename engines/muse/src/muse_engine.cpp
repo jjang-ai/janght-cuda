@@ -196,7 +196,11 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
     MUSE_CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,    max_verify * sizeof(int32_t), cudaHostAllocDefault));
     MUSE_CUDA_CHECK(cudaHostAlloc(&h_mask_pin_,   max_verify * sizeof(uint32_t), cudaHostAllocDefault));
 
-    if (comm_.is_distributed()) comm_.tcp_barrier();
+    if (comm_.is_distributed() && !comm_.tcp_barrier()) {
+        if (err) *err = "Startup barrier failed on rank " + std::to_string(opts_.rank);
+        destroy();
+        return false;
+    }
 
     initialized_ = true;
     size_t free_b = 0, tot_b = 0;
@@ -615,14 +619,14 @@ void MuseEngine::apply_logit_mask_words(const uint64_t* h_words, size_t n_words)
         weights_.cfg.vocab_size, stream_, b16_ws, b16_rank);
 }
 
-void MuseEngine::apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params) {
-    if (!params.logit_mask_fn) return;
+bool MuseEngine::apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params) {
+    if (!params.logit_mask_fn) return true;
     const int vocab = weights_.cfg.vocab_size;
-    if (vocab <= 0) return;
+    if (vocab <= 0) return true;
     const size_t req_words = static_cast<size_t>((vocab + 63) / 64);
     h_logit_mask_.clear();
     params.logit_mask_fn(generated, h_logit_mask_);
-    if (h_logit_mask_.empty()) return;
+    if (h_logit_mask_.empty()) return true;
     if (h_logit_mask_.size() < req_words) h_logit_mask_.resize(req_words, 0ULL);
 
     // Clear padding bits beyond vocab_size and verify at least 1 valid token remains.
@@ -634,15 +638,16 @@ void MuseEngine::apply_logit_mask(const std::vector<int32_t>& generated, const S
     for (size_t i = 0; i < req_words; ++i) {
         if (h_logit_mask_[i] != 0ULL) { any_valid = true; break; }
     }
-    if (!any_valid) return;
+    if (!any_valid) return true;
 
     if (comm_.is_distributed()) {
-        comm_.send_step(static_cast<uint32_t>(CtrlOp::ApplyLogitMask));
+        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::ApplyLogitMask))) return false;
         uint32_t nw = static_cast<uint32_t>(req_words);
-        comm_.bcast_step(&nw, sizeof(nw));
-        comm_.bcast_ctrl(h_logit_mask_.data(), req_words * sizeof(uint64_t));
+        if (!comm_.bcast_step(&nw, sizeof(nw))) return false;
+        if (!comm_.bcast_ctrl(h_logit_mask_.data(), req_words * sizeof(uint64_t))) return false;
     }
     apply_logit_mask_words(h_logit_mask_.data(), req_words);
+    return true;
 }
 
 bool MuseEngine::sample_rows(
@@ -752,6 +757,12 @@ bool MuseEngine::generate(
                       + std::to_string(full_cap_) + " (--max-ctx)";
         return false;
     }
+    auto control_error = [&]() {
+        // Some workers may already have advanced. Never reuse this group.
+        initialized_ = false;
+        if (err) *err = "Failed to send a generation command. Restart the group.";
+        return false;
+    };
     SamplingParams params = req_params;
     params.max_tokens = std::min(params.max_tokens, full_cap_ - static_cast<int>(prompt_tokens.size()) - 1);
     res = GenerateResult{};
@@ -785,16 +796,16 @@ bool MuseEngine::generate(
         dflash2_.reset_kv();
         dflash2_.reset_active_vocab();
         cached_seq_.clear();
-        if (comm_.is_distributed()) comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+        if (comm_.is_distributed() && !comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv))) return control_error();
     } else {
         // Trim DFlash2 kv_len if needed (exact when reuse == kv_len, OR safely rewind when un-wrapped inside SWA)
         if (dflash2_.active() && dflash2_.kv_len() != reuse) {
             if (reuse < dflash2_.kv_len() && dflash2_.kv_len() <= dflash_weights_.cfg.sliding_window) {
                 dflash2_.truncate_kv(reuse);
                 if (comm_.is_distributed()) {
-                    comm_.send_step(static_cast<uint32_t>(CtrlOp::TruncateKv));
+                    if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::TruncateKv))) return control_error();
                     int32_t new_len = reuse;
-                    comm_.bcast_step(&new_len, sizeof(new_len));
+                    if (!comm_.bcast_step(&new_len, sizeof(new_len))) return control_error();
                 }
                 cached_seq_.resize(reuse);
             } else {
@@ -802,7 +813,7 @@ bool MuseEngine::generate(
                 dflash2_.reset_kv();
                 dflash2_.reset_active_vocab();
                 cached_seq_.clear();
-                if (comm_.is_distributed()) comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv));
+                if (comm_.is_distributed() && !comm_.send_step(static_cast<uint32_t>(CtrlOp::ResetKv))) return control_error();
             }
         } else {
             cached_seq_.resize(reuse);
@@ -827,26 +838,26 @@ bool MuseEngine::generate(
         const bool need_df_chunk = use_df && (pos + chunk > p_len - df_win);
 
         if (comm_.is_distributed()) {
-            comm_.send_step(static_cast<uint32_t>(CtrlOp::PrefillChunk));
+            if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::PrefillChunk))) return control_error();
             ForwardCmd fcmd{chunk, pos, need_logits, need_df_chunk ? 1 : 0, 0, 0};
-            comm_.bcast_step(&fcmd, sizeof(fcmd));
-            comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens.data() + pos), chunk * sizeof(int32_t));
+            if (!comm_.bcast_step(&fcmd, sizeof(fcmd))) return control_error();
+            if (!comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens.data() + pos), chunk * sizeof(int32_t))) return control_error();
         }
         forward_rows(prompt_tokens.data() + pos, nullptr, chunk, pos, need_logits, need_df_chunk);
 
         if (use_df) {
             if (need_df_chunk) {
                 if (comm_.is_distributed()) {
-                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit))) return control_error();
                     int32_t n_new = chunk;
-                    comm_.bcast_step(&n_new, sizeof(n_new));
+                    if (!comm_.bcast_step(&n_new, sizeof(n_new))) return control_error();
                 }
                 dflash2_.commit_taps(d_taps_, chunk, stream_);
             } else {
                 if (comm_.is_distributed()) {
-                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit))) return control_error();
                     int32_t n_skip = -chunk; // negative => advance logical kv_len only!
-                    comm_.bcast_step(&n_skip, sizeof(n_skip));
+                    if (!comm_.bcast_step(&n_skip, sizeof(n_skip))) return control_error();
                 }
                 dflash2_.skip_kv(chunk);
             }
@@ -856,11 +867,11 @@ bool MuseEngine::generate(
 
     // Sample first generated token!
     std::vector<int32_t> sampled;
-    if (has_logit_mask) apply_logit_mask(res.tokens, params);
+    if (has_logit_mask && !apply_logit_mask(res.tokens, params)) return control_error();
     if (comm_.is_distributed()) {
-        comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
         SampleCmd scmd{1, 0, p_len, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
-        comm_.bcast_step(&scmd, sizeof(scmd));
+        if (!comm_.bcast_step(&scmd, sizeof(scmd))) return control_error();
     }
     if (!sample_rows(1, params, p_len, sampled, 0)) return lost_peer();
     int32_t cur_tok = sampled[0];
@@ -921,9 +932,9 @@ bool MuseEngine::generate(
         if (depth > 0 && !used_lookup) {
             auto td0 = Clock::now();
             if (comm_.is_distributed()) {
-                comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashPropose));
+                if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashPropose))) return control_error();
                 ProposeCmd pcmd{cur_tok, depth, pos + 1, params.temperature, params.draw_scale, params.seed};
-                comm_.bcast_step(&pcmd, sizeof(pcmd));
+                if (!comm_.bcast_step(&pcmd, sizeof(pcmd))) return control_error();
             }
             dflash2_.propose(
                 cur_tok, depth, params.temperature, params.draw_scale, params.seed, pos + 1,
@@ -935,25 +946,25 @@ bool MuseEngine::generate(
         if (depth <= 0) {
             auto ta0 = Clock::now();
             if (comm_.is_distributed()) {
-                comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep));
+                if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep))) return control_error();
                 ForwardCmd fcmd{1, pos, 1, use_df ? 1 : 0, 0, 0};
-                comm_.bcast_step(&fcmd, sizeof(fcmd));
-                comm_.bcast_step(&cur_tok, sizeof(cur_tok));
+                if (!comm_.bcast_step(&fcmd, sizeof(fcmd))) return control_error();
+                if (!comm_.bcast_step(&cur_tok, sizeof(cur_tok))) return control_error();
             }
             forward_rows(&cur_tok, nullptr, 1, pos, 1, use_df);
             if (use_df) {
                 if (comm_.is_distributed()) {
-                    comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                    if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit))) return control_error();
                     int32_t n_new = 1;
-                    comm_.bcast_step(&n_new, sizeof(n_new));
+                    if (!comm_.bcast_step(&n_new, sizeof(n_new))) return control_error();
                 }
                 dflash2_.commit_taps(d_taps_, 1, stream_);
             }
-            if (has_logit_mask) apply_logit_mask(res.tokens, params);
+            if (has_logit_mask && !apply_logit_mask(res.tokens, params)) return control_error();
             if (comm_.is_distributed()) {
-                comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+                if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
                 SampleCmd scmd{1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
-                comm_.bcast_step(&scmd, sizeof(scmd));
+                if (!comm_.bcast_step(&scmd, sizeof(scmd))) return control_error();
             }
             if (!sample_rows(1, params, pos + 1, sampled, 0)) return lost_peer();
             controller_.observe_ar(ms_since(ta0));
@@ -1021,13 +1032,13 @@ bool MuseEngine::generate(
         const bool use_tree_now = (num_forks > 0);
 
         if (comm_.is_distributed()) {
-            comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep));
+            if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::ForwardStep))) return control_error();
             ForwardCmd fcmd{M, pos, M, use_df ? 1 : 0, use_tree_now ? 1 : 0, use_tree_now ? 1 : 0};
-            comm_.bcast_step(&fcmd, sizeof(fcmd));
-            comm_.bcast_step(ver_tokens.data(), M * sizeof(int32_t));
+            if (!comm_.bcast_step(&fcmd, sizeof(fcmd))) return control_error();
+            if (!comm_.bcast_step(ver_tokens.data(), M * sizeof(int32_t))) return control_error();
             if (use_tree_now) {
-                comm_.bcast_step(ver_pos.data(), M * sizeof(int32_t));
-                comm_.bcast_step(tree_mask.data(), M * sizeof(uint32_t));
+                if (!comm_.bcast_step(ver_pos.data(), M * sizeof(int32_t))) return control_error();
+                if (!comm_.bcast_step(tree_mask.data(), M * sizeof(uint32_t))) return control_error();
             }
         }
         forward_rows(
@@ -1038,9 +1049,9 @@ bool MuseEngine::generate(
 
         // Sample target predictions for main-chain rows `0 .. main_depth`!
         if (comm_.is_distributed()) {
-            comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+            if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
             SampleCmd scmd{main_depth + 1, 0, pos + 1, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
-            comm_.bcast_step(&scmd, sizeof(scmd));
+            if (!comm_.bcast_step(&scmd, sizeof(scmd))) return control_error();
         }
         if (!sample_rows(main_depth + 1, params, pos + 1, sampled, 0)) return lost_peer();
 
@@ -1059,17 +1070,17 @@ bool MuseEngine::generate(
                 if (accepted == fork_at[f] && bonus_tok == alt_ids[fork_at[f]]) {
                     tree_hit = true;
                     if (comm_.is_distributed()) {
-                        comm_.send_step(static_cast<uint32_t>(CtrlOp::TreePromote));
+                        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::TreePromote))) return control_error();
                         TreePromoteCmd tcmd{pos, fork_node[f], fork_at[f] + 1, use_df ? 1 : 0};
-                        comm_.bcast_step(&tcmd, sizeof(tcmd));
+                        if (!comm_.bcast_step(&tcmd, sizeof(tcmd))) return control_error();
                     }
                     promote_tree_fork(pos, fork_node[f], fork_at[f] + 1, use_df);
 
                     std::vector<int32_t> fork_sampled;
                     if (comm_.is_distributed()) {
-                        comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample));
+                        if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::Sample))) return control_error();
                         SampleCmd scmd{1, fork_node[f], pos + fork_at[f] + 2, params.top_k, params.temperature, params.top_p, params.min_p, params.seed};
-                        comm_.bcast_step(&scmd, sizeof(scmd));
+                        if (!comm_.bcast_step(&scmd, sizeof(scmd))) return control_error();
                     }
                     if (!sample_rows(1, params, pos + fork_at[f] + 2, fork_sampled, fork_node[f])) return lost_peer();
                     tree_extra_tok = fork_sampled[0];
@@ -1082,9 +1093,9 @@ bool MuseEngine::generate(
         const int committed = accepted + (tree_hit ? 2 : 1);
         if (use_df) {
             if (comm_.is_distributed()) {
-                comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit));
+                if (!comm_.send_step(static_cast<uint32_t>(CtrlOp::DFlashCommit))) return control_error();
                 int32_t n_new = committed;
-                comm_.bcast_step(&n_new, sizeof(n_new));
+                if (!comm_.bcast_step(&n_new, sizeof(n_new))) return control_error();
             }
             dflash2_.commit_taps(d_taps_, committed, stream_);
         }

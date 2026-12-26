@@ -135,7 +135,7 @@ private:
         int logit_row_off = 0);
 
     // Apply optional constrained-decoding allowed bitset to `d_logits_` (row 0) before `sample_rows`.
-    void apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params);
+    bool apply_logit_mask(const std::vector<int32_t>& generated, const SamplingParams& params);
     void apply_logit_mask_words(const uint64_t* h_words, size_t n_words);
 
     // On Tree Verify hit: promote fork KV slot & tap row (`src_row -> dst_row`) cleanly across all layers.
