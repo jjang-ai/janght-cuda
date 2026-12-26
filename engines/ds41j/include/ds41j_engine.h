@@ -248,6 +248,9 @@ private:
     janght_rc_t abort_all_impl();
     janght_rc_t step_impl(janght_token_event_t* out_tokens, size_t max_out, size_t* out_count, bool answer = false);
     bool answer_next();
+    void need_sync(bool ok);
+    void sync_ctrl(void* buf, size_t nbytes);  // bcast_ctrl and bcast_step that end the process on failure
+    void sync_step(void* buf, size_t nbytes);
     bool reading_settings_agree();
     janght_rc_t prompt_logprobs_impl(
         const int32_t* prompt_tokens,

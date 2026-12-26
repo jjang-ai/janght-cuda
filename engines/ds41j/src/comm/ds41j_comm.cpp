@@ -3152,7 +3152,7 @@ bool DirectComm::recv_op(uint32_t* op) {
         return bcast_ctrl(op, sizeof(*op));
     }
     const int ctrl_fd = is_roce_tp4() ? impl_->tp4_fds[0] : impl_->tcp_fd;
-    const auto t0 = std::chrono::steady_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
     bool idle = false;
     for (unsigned n = 0;; ++n) {
         // A TCP message whose header has been read goes next once every mailbox message sent before it is taken.
@@ -3168,9 +3168,15 @@ bool DirectComm::recv_op(uint32_t* op) {
                     if (!recv_exact(ctrl_fd, &wm_, sizeof(wm_))) return false;
                 }
                 wm_pending_ = true;
+                t0 = std::chrono::steady_clock::now();
                 continue;
             }
             if (!idle && std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(60)) idle = true;
+        }
+        // The mailbox message that goes before a TCP header is already on its way, so don't wait for it for ever.
+        if (wm_pending_ && (n & 65535u) == 65535u && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(60)) {
+            std::fprintf(stderr, "[ds41j_comm r=%d] TIMEOUT waiting for step message %llu\n", rank_, (unsigned long long)mbox_seq_);
+            return false;
         }
         cpu_relax();
     }

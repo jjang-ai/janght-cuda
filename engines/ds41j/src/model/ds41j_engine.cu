@@ -4870,8 +4870,8 @@ void Engine::apply_logit_mask_for_slot(int row_idx, int slot_idx) {
         active = (rc != 0) ? 1u : 0u;
     }
     if (comm_.is_distributed()) {
-        comm_.bcast_step(&active, sizeof(active));
-        if (active) comm_.bcast_step(bits.data(), kMaskWords * sizeof(uint64_t));
+        sync_step(&active, sizeof(active));
+        if (active) sync_step(bits.data(), kMaskWords * sizeof(uint64_t));
     }
     if (!active) return;
     if (!d_logit_mask_) {
@@ -6306,9 +6306,9 @@ janght_rc_t Engine::submit_constrained(
     }
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::SetLogitMask);
-        comm_.bcast_ctrl(&op, sizeof(op));
+        sync_ctrl(&op, sizeof(op));
         uint64_t rid = req.request_id;
-        comm_.bcast_ctrl(&rid, sizeof(rid));
+        sync_ctrl(&rid, sizeof(rid));
     }
     return JANGHT_OK;
 }
@@ -6413,19 +6413,19 @@ janght_rc_t Engine::submit_ex(
     // Broadcast Submit + tokens + uncached encoded VL spans to peer ranks!
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Submit);
-        comm_.bcast_ctrl(&op, sizeof(op));
-        comm_.bcast_ctrl(const_cast<EngineReqParams*>(&params), sizeof(params));
-        comm_.bcast_ctrl(&sopts, sizeof(sopts));
-        comm_.bcast_ctrl(&sext, sizeof(sext));
+        sync_ctrl(&op, sizeof(op));
+        sync_ctrl(const_cast<EngineReqParams*>(&params), sizeof(params));
+        sync_ctrl(&sopts, sizeof(sopts));
+        sync_ctrl(&sext, sizeof(sext));
         uint64_t plen = static_cast<uint64_t>(prompt_len);
-        comm_.bcast_ctrl(&plen, sizeof(plen));
-        comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
+        sync_ctrl(&plen, sizeof(plen));
+        sync_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
         uint32_t nimg = static_cast<uint32_t>(vl_metas.size());
-        comm_.bcast_ctrl(&nimg, sizeof(nimg));
+        sync_ctrl(&nimg, sizeof(nimg));
         for (auto& vm : vl_metas) {
             struct VlHdr { uint32_t s, l, has_emb; uint64_t h; } vh{
                 vm.span_start, vm.span_len, vm.d_embeds ? 1u : 0u, vm.content_hash};
-            comm_.bcast_ctrl(&vh, sizeof(vh));
+            sync_ctrl(&vh, sizeof(vh));
             if (vm.d_embeds) {
                 comm_.bcast_bf16_from_r0(vm.d_embeds, static_cast<size_t>(vm.span_len) * kHiddenSize, stream_);
             }
@@ -6460,8 +6460,8 @@ janght_rc_t Engine::cancel(uint64_t request_id) {
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Cancel);
-        comm_.bcast_ctrl(&op, sizeof(op));
-        comm_.bcast_ctrl(&request_id, sizeof(request_id));
+        sync_ctrl(&op, sizeof(op));
+        sync_ctrl(&request_id, sizeof(request_id));
     }
     return cancel_impl(request_id);
 }
@@ -6491,10 +6491,18 @@ janght_rc_t Engine::abort_all() {
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::AbortAll);
-        comm_.bcast_ctrl(&op, sizeof(op));
+        sync_ctrl(&op, sizeof(op));
     }
     return abort_all_impl();
 }
+
+// A control message that did not arrive leaves this rank with another plan, prompt or mask than the others, and there is no
+// safe way to leave the step alone. Four Sparks stop in the comm layer already. PCIe ranks share this process, so nothing is lost there.
+void Engine::need_sync(bool ok) {
+    if (!ok && !comm_.is_pcie_p2p()) die("Rank %d: a control message was lost, stopping. Restart all ranks.", weights_.rank);
+}
+void Engine::sync_ctrl(void* buf, size_t nbytes) { need_sync(comm_.bcast_ctrl(buf, nbytes)); }
+void Engine::sync_step(void* buf, size_t nbytes) { need_sync(comm_.bcast_step(buf, nbytes)); }
 
 // PR #54 (credit @Blackwellboy): DS41J_ANSWER_TURNS=N (0: off) interleaves N decode steps between prompt chunks.
 bool Engine::answer_next() {
@@ -6937,7 +6945,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         }
         if (uma_b > 1 && g_multi_pause > 0 && --g_multi_pause == 0) g_multi_gain = 1.0;
         if (comm_.is_distributed()) {
-            comm_.bcast_step(&ctrl_plan, sizeof(ctrl_plan));
+            sync_step(&ctrl_plan, sizeof(ctrl_plan));
         }
         hostt::lap(hostt::kPlan);
         const int32_t* h_desired_k = ctrl_plan.desired_k;
@@ -7302,7 +7310,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 }
             }
             if (comm_.is_distributed()) {
-                comm_.bcast_step(&bplan, sizeof(bplan));
+                sync_step(&bplan, sizeof(bplan));
             }
             for (int b = 0; b < uma_b; ++b) {
                 if (!b_used_sam[b] && b_neural_k[b] > 0) {
@@ -7485,7 +7493,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 plan_f[0] = best_km;
                 for (int f = 0; f < kMaxF; ++f) plan_f[1 + f] = best_fl[f];
             }
-            if (comm_.is_distributed()) comm_.bcast_step(plan_f, sizeof(plan_f));
+            if (comm_.is_distributed()) sync_step(plan_f, sizeof(plan_f));
             b_k[0] = plan_f[0];
             b_neural_k[0] = std::min(b_neural_k[0], plan_f[0]);
             for (int f = 0; f < ytree_fork.num_forks && f < kMaxF; ++f) {
@@ -8071,7 +8079,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
         agg.steps_since_spec = all_zero_k ? min_steps_since : 0;
         uniform_batch_k = agg.choose_k(per_slot_budget - 1, false, 0, B);
         if (comm_.is_distributed()) {
-            comm_.bcast_step(&uniform_batch_k, sizeof(uniform_batch_k));
+            sync_step(&uniform_batch_k, sizeof(uniform_batch_k));
         }
         for (int b = 0; b < B; ++b) {
             auto& ad = slots_[active_slots[b]].adapt;
@@ -8134,7 +8142,7 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                     }
                 }
                 if (comm_.is_distributed()) {
-                    comm_.bcast_step(&up, sizeof(up));
+                    sync_step(&up, sizeof(up));
                 }
                 if (up.mode == 1 && up.sam_len > 0) {
                     K_b = up.sam_len;
@@ -8150,14 +8158,14 @@ janght_rc_t Engine::step_impl(janght_token_event_t* out_tokens, size_t max_out, 
                 if (sam_k >= 4) {
                     desired_k = std::min(max_k_allowed, sam_k);
                     if (comm_.is_distributed() && uniform_batch_k < 0) {
-                        comm_.bcast_step(&desired_k, sizeof(desired_k));
+                        sync_step(&desired_k, sizeof(desired_k));
                     }
                 } else if (uniform_batch_k >= 0) {
                     desired_k = std::min(max_k_allowed, uniform_batch_k);
                 } else {
                     desired_k = sl.adapt.choose_k(max_k_allowed, false, 0, B);
                     if (comm_.is_distributed()) {
-                        comm_.bcast_step(&desired_k, sizeof(desired_k));
+                        sync_step(&desired_k, sizeof(desired_k));
                     }
                 }
                 if (sam_k >= 4 && desired_k > 0) {
@@ -8505,7 +8513,7 @@ janght_rc_t Engine::step(janght_token_event_t* out_tokens, size_t max_out, size_
         bool work = false;
         for (const auto& sl : slots_) work = work || sl.state == SlotState::Prefill || sl.state == SlotState::Decode;
         uint32_t tcp_op = op;
-        if (work) comm_.send_step(op); else comm_.bcast_ctrl(&tcp_op, sizeof(tcp_op));
+        if (work) need_sync(comm_.send_step(op)); else sync_ctrl(&tcp_op, sizeof(tcp_op));
     }
     auto status = step_impl(out_tokens, max_out, out_count, answer);
     if (weights_.world_size == 4) comm_.check_tp4_fault();
@@ -8629,10 +8637,10 @@ janght_rc_t Engine::prompt_logprobs(
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::PromptLogprobs);
-        comm_.bcast_ctrl(&op, sizeof(op));
+        sync_ctrl(&op, sizeof(op));
         uint64_t plen = static_cast<uint64_t>(prompt_len);
-        comm_.bcast_ctrl(&plen, sizeof(plen));
-        comm_.bcast_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
+        sync_ctrl(&plen, sizeof(plen));
+        sync_ctrl(const_cast<int32_t*>(prompt_tokens), prompt_len * sizeof(int32_t));
     }
     return finish_tables(prompt_logprobs_impl(prompt_tokens, prompt_len, out_logprobs, out_next_token_id, out_next_logprob));
 }
@@ -8645,7 +8653,7 @@ janght_rc_t Engine::health_generate(uint32_t timeout_ms) {
     CUDA_CHECK(cudaSetDevice(device_id_));
     if (comm_.is_distributed() && weights_.rank == 0) {
         uint32_t op = static_cast<uint32_t>(CtrlOp::Health);
-        comm_.bcast_ctrl(&op, sizeof(op));
+        sync_ctrl(&op, sizeof(op));
         comm_.tcp_barrier();
     }
     return JANGHT_OK;
@@ -8658,8 +8666,8 @@ janght_rc_t Engine::run_worker_once() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return JANGHT_ERR_BAD_ARG;
     uint32_t op_u = 0;
     if (!comm_.recv_op(&op_u)) {
-        std::fprintf(stderr, "[ds41j_worker] Control link closed; exiting.\n");
-        return JANGHT_ERR_MISSING;
+        std::fprintf(stderr, "[ds41j_worker] Control link lost without a shutdown command; exiting with an error.\n");
+        return JANGHT_ERR_INTERNAL;
     }
     CtrlOp op = static_cast<CtrlOp>(op_u);
     if (op == CtrlOp::Shutdown) {
@@ -8672,18 +8680,18 @@ janght_rc_t Engine::run_worker_once() {
         EngineSubmitOpts sopts{};
         EngineSamplingExt sext{0.0f, 1.0f, 0.0f, 0.0f};
         uint64_t plen = 0;
-        comm_.bcast_ctrl(&params, sizeof(params));
-        comm_.bcast_ctrl(&sopts, sizeof(sopts));
-        comm_.bcast_ctrl(&sext, sizeof(sext));
-        comm_.bcast_ctrl(&plen, sizeof(plen));
+        sync_ctrl(&params, sizeof(params));
+        sync_ctrl(&sopts, sizeof(sopts));
+        sync_ctrl(&sext, sizeof(sext));
+        sync_ctrl(&plen, sizeof(plen));
         std::vector<int32_t> ptoks(plen);
-        comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
+        sync_ctrl(ptoks.data(), plen * sizeof(int32_t));
         uint32_t nimg = 0;
-        comm_.bcast_ctrl(&nimg, sizeof(nimg));
+        sync_ctrl(&nimg, sizeof(nimg));
         std::vector<VlSpanMeta> vl_metas(nimg);
         for (uint32_t i = 0; i < nimg; ++i) {
             struct VlHdr { uint32_t s, l, has_emb; uint64_t h; } vh{};
-            comm_.bcast_ctrl(&vh, sizeof(vh));
+            sync_ctrl(&vh, sizeof(vh));
             vl_metas[i].span_start = vh.s;
             vl_metas[i].span_len = vh.l;
             vl_metas[i].content_hash = vh.h;
@@ -8696,7 +8704,7 @@ janght_rc_t Engine::run_worker_once() {
         submit_impl(params, ptoks.data(), static_cast<size_t>(plen), sopts, sext, vl_metas, nullptr);
     } else if (op == CtrlOp::Cancel) {
         uint64_t rid = 0;
-        comm_.bcast_ctrl(&rid, sizeof(rid));
+        sync_ctrl(&rid, sizeof(rid));
         cancel_impl(rid);
     } else if (op == CtrlOp::AbortAll) {
         abort_all_impl();
@@ -8705,15 +8713,15 @@ janght_rc_t Engine::run_worker_once() {
         (void)finish_tables(step_impl(nullptr, 0, &cnt, op == CtrlOp::StepAnswer));
     } else if (op == CtrlOp::PromptLogprobs) {
         uint64_t plen = 0;
-        comm_.bcast_ctrl(&plen, sizeof(plen));
+        sync_ctrl(&plen, sizeof(plen));
         std::vector<int32_t> ptoks(plen);
-        comm_.bcast_ctrl(ptoks.data(), plen * sizeof(int32_t));
+        sync_ctrl(ptoks.data(), plen * sizeof(int32_t));
         (void)finish_tables(prompt_logprobs_impl(ptoks.data(), static_cast<size_t>(plen), nullptr, nullptr, nullptr));
     } else if (op == CtrlOp::Health) {
         comm_.tcp_barrier();
     } else if (op == CtrlOp::SetLogitMask) {
         uint64_t rid = 0;
-        comm_.bcast_ctrl(&rid, sizeof(rid));
+        sync_ctrl(&rid, sizeof(rid));
         for (auto& sl : slots_) {
             if (sl.state != SlotState::Free && sl.state != SlotState::Parked && sl.request_id == rid) {
                 sl.has_logit_mask = true;
@@ -8728,8 +8736,9 @@ int Engine::run_worker_loop() {
     if (!initialized_ || !comm_.is_distributed() || weights_.rank == 0) return -1;
     std::printf("[ds41j_worker] Rank %d entering lockstep loop...\n", weights_.rank);
     std::fflush(stdout);
-    while (run_worker_once() == JANGHT_OK) {}
-    return 0;
+    janght_rc_t rc = JANGHT_OK;
+    while (rc == JANGHT_OK) rc = run_worker_once();
+    return rc == JANGHT_ERR_MISSING ? 0 : 1;  // JANGHT_ERR_MISSING: the shutdown command
 }
 
 } // namespace ds41j
