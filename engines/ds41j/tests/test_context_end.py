@@ -27,7 +27,11 @@ constexpr int32_t kEosTokenId = 1;
 struct { uint32_t max_ctx_len; bool enable_sam_draft = true; } cfg_;
 struct KvSlot { int seq_len; } kv;
 struct { KvSlot& slot(int) { return kv; } } kv_pool_;
+constexpr int32_t kNumericalFaultToken = -2;
+constexpr unsigned JANGHT_STOP_CANCELLED = 3;
+struct { int rank = 0; } weights_;
 struct Slot {
+    bool bypass_cache = false;
     std::vector<int32_t> tokens; int generated = 0, pending_tok = 0; bool ignore_eos = false; uint64_t request_id = 1;
     struct { int max_tokens; } params; struct { float repetition_penalty = 1, presence_penalty = 0, frequency_penalty = 0; } samp_ext;
     std::map<int32_t, int> all_tok_cnt, gen_tok_cnt; struct { void feed_one(int32_t) {} } sam;

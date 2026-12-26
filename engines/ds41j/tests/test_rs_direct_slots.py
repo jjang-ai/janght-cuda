@@ -65,7 +65,7 @@ int main() {
             const int I = W == 2 ? 1152 : (scheme == ExpertScheme::Mxfp4 ? 576 : (rank < 2 ? 640 : 512));
             struct { int world_size; } weights_{W};
             struct { ExpertProjWeights exp_gate, exp_down; } lw{{scheme, I, kHiddenSize}, {scheme, kHiddenSize, I}};
-''' + cut(eng, "            comm::RsFp8DirectSlot rs_dir[2]{};", "            // Wave 4A: Overlap L14") + r'''
+''' + cut(eng, "            comm::RsFp8DirectSlot rs_dir[2]{};", "            bool ce_early_eng_sc = false;") + r'''
             for (auto& s : rs_dir) s.filled = s.active && kernels::writes_slots(lw.exp_gate, lw.exp_down);
 ''' + cut(eng, "            CUDA_CHECK(cudaStreamWaitEvent(stream_comm_, ev_moe_comb_[0], 0));\n            if (rs_dir_ok)",
          "            // Wave 2G: Run own_shared(Half 1)") + r'''

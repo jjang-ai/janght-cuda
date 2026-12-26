@@ -54,6 +54,8 @@ struct Engine {
     vector<Slot> slots_{2};
     vector<ParkedPrefixEntry> parked_pool_;
     uint64_t tick_counter_=0, pool_id_counter_=0, ram_prefix_used_bytes_=0;
+    bool next_l1_hint_ready_=false;
+    int next_l1_hint_slot_=-1;
     bool next_l1_prefetched_=false;
     int next_l1_slot_=-1, stream_=0;
     struct { void wait_prefetch(int) { abort(); } } engram_;

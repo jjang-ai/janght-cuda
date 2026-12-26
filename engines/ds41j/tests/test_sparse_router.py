@@ -61,8 +61,9 @@ template<class T> T __shfl_xor_sync(unsigned, T v, int k){
 test = r"""
 int main() {
     int bad=0, count=0;
-    for (int E : {128,384}) for (int threads : {32,64,128,256}) {
-        const int K=E==128 ? 3 : 6;
+    for (int K : {3,6,8}) for (int threads : {32,64,128,256}) {
+        if (K==8 && threads!=32) continue;  // extra case for the second one-warp specialization
+        const int E=K==3 ? 128 : 384;
         // Include every shortage, bad raw logits, exactly K, and a dense tie.
         for(int n=-1; n<=K+1; ++n) {
             std::vector<float> x(E,1.f), bias(E, -INFINITY);
@@ -71,13 +72,18 @@ int main() {
                 std::fill(bias.begin(),bias.end(),0.f);
             } else if(n>K) std::fill(bias.begin(),bias.end(),0.f);
             else for(int j=0;j<n;j++) bias[E-1-j]=float(j);
-            int ids[6]={}; float weights[6]={};
+            int ids[8]={}; float weights[8]={};
             pthread_barrier_init(&sync_point,nullptr,threads);
             std::vector<std::thread> ts;
             for(int i=0;i<threads;i++) ts.emplace_back([&,i]{
                 threadIdx.x=i;
-                #define INPUT x.data(),bias.data(),nullptr,nullptr,ids,weights,1,E,K,1.f
-                if(threads==32) k_moe_router_topk_from_logits(INPUT);
+                #define ROW x.data(),bias.data(),nullptr,nullptr,ids,weights,1,E
+                #define INPUT ROW,K,1.f
+                if(threads==32) {
+                    if(K==3) k_moe_router_topk_from_logits<3>(ROW,1.f);
+                    if(K==6) k_moe_router_topk_from_logits<6>(ROW,1.f);
+                    if(K==8) k_moe_router_topk_from_logits<8>(ROW,1.f);
+                }
                 if(threads==64) spark_selector(x.data(),bias.data(),ids,weights,E,K);
                 if(threads==128) k_moe_router_topk_fast(INPUT);
                 if(threads==256) k_moe_router_topk_coop(INPUT);
