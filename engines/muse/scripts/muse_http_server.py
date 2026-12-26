@@ -1009,6 +1009,8 @@ class MuseBackendClient:
             conn.request("GET", "/health")
             resp = conn.getresponse()
             data = resp.read().decode("utf-8", errors="replace")
+            if resp.status == 503:
+                return {"status": "unavailable"}
             return json.loads(data) if resp.status == 200 else {"status": "error", "code": resp.status, "detail": data}
         finally:
             conn.close()

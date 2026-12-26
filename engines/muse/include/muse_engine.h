@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -32,6 +33,7 @@ struct EngineOptions {
     bool  enable_graphs   = true;       // enable CUDA Graph capture for decode/verify
     bool  enable_prefix   = true;       // enable exact prefix KV reuse across turns
     int   fixed_draft_k   = 0;          // 0 = adaptive; >0 = force fixed draft depth K (for ablation!)
+    std::function<void()> on_prefill_chunk;
 };
 
 struct SamplingParams {
@@ -185,7 +187,7 @@ private:
     AdaptiveDraftController controller_;
 
     cudaStream_t stream_ = nullptr;
-    bool initialized_ = false;
+    std::atomic<bool> initialized_{false}; // also read by health probes
 
     // KV Cache:
     //   - Sliding window layers (39/52): circular buffer of size `swa_cap_` (2048 + 64) -> ~78 MiB total!

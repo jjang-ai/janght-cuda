@@ -933,6 +933,7 @@ bool MuseEngine::generate(
             }
         }
         pos += chunk;
+        if (opts_.on_prefill_chunk) opts_.on_prefill_chunk();
     }
 
     // Sample first generated token!

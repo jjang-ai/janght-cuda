@@ -149,8 +149,18 @@ struct Inbox {
     std::mutex mu;
     std::condition_variable cv;
     std::deque<Request> ready;
+    std::function<std::string()> health; // under mu, cleared before the engine goes away
     std::atomic<int> readers{0};
     std::atomic<size_t> held{0};
+
+    bool pop(Request& r) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !ready.empty(); })) return false;
+        r = std::move(ready.front());
+        ready.pop_front();
+        held -= r.held;
+        return true;
+    }
 };
 
 static bool connection_broken(int fd) {
@@ -219,6 +229,17 @@ static void read_request(int cfd, Inbox& in) {
             }
         }
         if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+    }
+    if (req.rfind("GET /health", 0) == 0) {
+        in.held -= req.size();
+        std::string reply;
+        {
+            std::lock_guard<std::mutex> lk(in.mu);
+            if (in.health) reply = in.health();
+        }
+        send_str(cfd, reply);
+        ::close(cfd);
+        return;
     }
     Request whole{cfd, req.substr(0, hdr_end), req.substr(hdr_end + 4, content_len), req.size()};
     std::string().swap(req);
@@ -324,6 +345,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // Only the engine thread advances this clock. A responsive reader alone proves nothing.
+    std::atomic<int64_t> progress{0}; // positive during a request, negative on each idle poll
+    auto now_ms = [] {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto advance = [&] { progress.store(now_ms()); };
+    opts.on_prefill_chunk = advance;
+
     ::signal(SIGINT, on_sig);
     ::signal(SIGTERM, on_sig);
     ::signal(SIGPIPE, SIG_IGN);
@@ -386,7 +416,7 @@ int main(int argc, char** argv) {
 
     const auto shared = std::make_shared<Inbox>(); // the readers share it: one may still wait for its client at the end
     Inbox& inbox = *shared;
-    std::thread acceptor([&] {
+    auto accept_loop = [&] {
         while (!g_stop.load()) {
             struct timeval tv{0, 250000};
             fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
@@ -401,23 +431,11 @@ int main(int argc, char** argv) {
             ++inbox.readers;
             std::thread([cfd, shared] { read_request(cfd, *shared); --shared->readers; }).detach();
         }
-    });
+    };
 
-    while (!g_stop.load()) {
-        Request r;
-        {
-            std::unique_lock<std::mutex> lk(inbox.mu);
-            if (!inbox.cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !inbox.ready.empty(); })) continue;
-            r = std::move(inbox.ready.front());
-            inbox.ready.pop_front();
-            inbox.held -= r.held;
-        }
-        if (connection_broken(r.fd)) { ::close(r.fd); continue; }
-        const int cfd = r.fd;
-        const std::string& req = r.head;
-        const std::string& body = r.body;
-
-        if (req.rfind("GET /health", 0) == 0) {
+    inbox.health = [&] {
+        const auto last = progress.load();
+        auto describe = [&] {
             std::ostringstream os;
             os << "{\"status\":\"" << (eng.healthy() ? "ok" : "error") << "\",\"engine\":\"musej\""
                << ",\"model\":\"" << json_escape(model_name) << "\""
@@ -425,9 +443,31 @@ int main(int argc, char** argv) {
                << ",\"world_size\":" << eng.world_size()
                << ",\"dflash2\":" << ((eng.has_dflash2() && default_dflash2) ? "true" : "false")
                << ",\"max_ctx\":" << opts.max_ctx
-               << "}";
-            send_str(cfd, http_json(200, "OK", os.str()));
-        } else if (req.rfind("GET /v1/models", 0) == 0) {
+               << ",\"busy\":" << (last > 0 ? "true" : "false") << "}";
+            return os.str();
+        };
+        const auto body = describe();
+        if (last && now_ms() - std::abs(last) >= 10000) { // same silence budget as the front end
+            // Preserve an explicit engine error even if progress has also stopped.
+            std::string status;
+            if (muse::json_fsm::JsonValue::extract_top_level_field(body, "status", status)
+                && status == R"("ok")")
+                return http_json(503, "Service Unavailable", R"({"status":"unavailable"})");
+        }
+        return http_json(200, "OK", body);
+    };
+    std::thread acceptor(accept_loop);
+    while (!g_stop.load()) {
+        progress.store(-now_ms());
+        Request r;
+        if (!inbox.pop(r)) continue;
+        if (connection_broken(r.fd)) { ::close(r.fd); continue; }
+        advance();
+        const int cfd = r.fd;
+        const std::string& req = r.head;
+        const std::string& body = r.body;
+
+        if (req.rfind("GET /v1/models", 0) == 0) {
             send_str(cfd, http_json(200, "OK",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) + "\",\"object\":\"model\",\"owned_by\":\"musej\"}]}"));
         } else if (req.rfind("POST /v1/token_completions", 0) == 0) {
@@ -592,6 +632,7 @@ int main(int argc, char** argv) {
                     eng.set_dflash2_enabled(req_dflash2);
                     if (clear_cache) eng.clear_kv_cache();
                     ok = eng.generate(ptoks, sp, res, [&](int32_t tok, bool /*fin*/) -> bool {
+                        advance();
                         if (!client_alive) return false;
                         char line[96];
                         std::snprintf(line, sizeof(line), "data: {\"t\":%d}\n\n", tok);
@@ -633,13 +674,10 @@ int main(int argc, char** argv) {
                     bind_fsm_locked();
                     eng.set_dflash2_enabled(req_dflash2);
                     if (clear_cache) eng.clear_kv_cache();
-                    muse::TokenCallback cb = nullptr;
-                    if (!stop_ids.empty()) {
-                        cb = [&](int32_t tok, bool /*fin*/) -> bool {
-                            return !is_custom_stop(tok);
-                        };
-                    }
-                    ok = eng.generate(ptoks, sp, res, cb, &gerr);
+                    ok = eng.generate(ptoks, sp, res, [&](int32_t tok, bool) {
+                        advance();
+                        return !is_custom_stop(tok);
+                    }, &gerr);
                     eng.set_dflash2_enabled(default_dflash2);
                 }
                 if (!ok) {
@@ -671,6 +709,10 @@ int main(int argc, char** argv) {
         ::close(cfd);
     }
     acceptor.join();
+    {
+        std::lock_guard<std::mutex> lk(inbox.mu);
+        inbox.health = {};
+    }
     ::close(lfd);
     return 0;
 }
