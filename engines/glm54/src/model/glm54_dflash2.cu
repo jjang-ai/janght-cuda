@@ -391,7 +391,7 @@ void k_df2_extract_top16_split8_bf16(
         const float lv = __bfloat162float(__ldg(lr + i));
         const int gid = vocab_off + i;
         if (lv > t0) { t1 = t0; i1 = i0; t0 = lv; i0 = gid; }
-        else if (lv > t1) { t1 = lv; i1 = i0; }
+        else if (lv > t1) { t1 = lv; i1 = gid; }
     }
     __shared__ float c_val[512];
     __shared__ int   c_id[512];
