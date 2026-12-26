@@ -53,6 +53,12 @@ with tempfile.TemporaryDirectory() as d:
     rc, valid, log = model("missing", GATES, shard2=GATES[:1])
     check(rc != 0 and not valid, f"a tensor of the index is in no shard: rc={rc} header={valid}")
 
+    # A stale copy of the norm in shard b cannot stand in for the missing second gate.
+    rc, valid, log = model("duplicate", GATES, shard2=[GATES[0], NORM])
+    check(rc != 0 and not valid, f"a duplicate masked a missing gate: rc={rc} header={valid}")
+    rc, valid, log = model("extra", GATES, shard2=[*GATES, NORM])
+    check(rc == 0 and valid, f"all indexed tensors present: rc={rc} header={valid}")
+
     rc, log = pack("--model", d / "good", "--out-dir", d / "x")
     check(rc != 0 and "--model " in log, "an unknown option is not named")
 print(f"{fails} failed" if fails else "all passed")

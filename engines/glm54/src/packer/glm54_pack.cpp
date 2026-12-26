@@ -1403,7 +1403,10 @@ int main(int argc, char** argv) {
             ::close(fd);
 
             for (const auto& kv : metas) {
-                indexed_tensors += weight_map.count(kv.first);
+                // Only the indexed shard may write or count this tensor.
+                const auto owner = weight_map.find(kv.first);
+                if (owner == weight_map.end() || owner->second != shards[si]) continue;
+                ++indexed_tensors;
                 const uint8_t* raw = buf.data() + kv.second.off_begin;
                 if (!dispatch_tensor(kv.first, kv.second, raw, ranks, include_mtp, mtp_nvfp4, include_vision, handled_tensors)) {
                     std::lock_guard<std::mutex> lk(log_mu);
