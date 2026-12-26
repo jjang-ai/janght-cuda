@@ -577,6 +577,32 @@ struct ServerState {
     }
 };
 
+// False if the body isn't one whole JSON object, for example because Content-Length is too short or missing.
+// Looks at brackets and strings only: the fields are read later.
+static bool is_whole_object(const std::string& s) {
+    std::string open; // closing brackets still to come
+    bool in_string = false, ended = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_string = false;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        } else if (ended || (open.empty() && c != '{')) {
+            return false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            open += c == '{' ? '}' : ']';
+        } else if (c == '}' || c == ']') {
+            if (open.back() != c) return false;
+            open.pop_back();
+            ended = open.empty();
+        }
+    }
+    return ended;
+}
+
 static size_t parse_content_length(const std::string& req, size_t hdr_end) {
     size_t pos = 0;
     while (pos < hdr_end) {
@@ -731,6 +757,11 @@ static void handle_client(int cfd, ServerState& st) {
     const bool is_resp = (method == "POST" && path == "/v1/responses");
     if (!is_chat && !is_comp && !is_anth && !is_resp) {
         send_http(cfd, 404, "application/json", "{\"error\":\"not found\"}");
+        return;
+    }
+    if (!is_whole_object(body)) {
+        send_http(cfd, 400, "application/json",
+                  "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the request body is not a complete JSON object\"}}");
         return;
     }
 

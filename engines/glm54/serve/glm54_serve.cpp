@@ -125,6 +125,32 @@ static std::string make_unique_id(const char* prefix) {
     return std::string(prefix) + std::to_string(seq) + "_" + std::to_string(ts);
 }
 
+// False if the body isn't one whole JSON object, for example because Content-Length is too short or missing.
+// Looks at brackets and strings only: the fields are read later.
+static bool is_whole_object(const std::string& s) {
+    std::string open; // closing brackets still to come
+    bool in_string = false, ended = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_string = false;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        } else if (ended || (open.empty() && c != '{')) {
+            return false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            open += c == '{' ? '}' : ']';
+        } else if (c == '}' || c == ']') {
+            if (open.back() != c) return false;
+            open.pop_back();
+            ended = open.empty();
+        }
+    }
+    return ended;
+}
+
 // ============================================================================
 // Minimal JSON helpers (escape/unescape + field extraction)
 // ============================================================================
@@ -2203,6 +2229,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         send_json(cfd, 200, "OK",
                   "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) +
                   "\",\"object\":\"model\",\"owned_by\":\"jjang-ai\"}]}");
+        ::close(cfd);
+        return;
+    }
+    const bool takes_json = path == "/tokenize" || path == "/detokenize" || path == "/v1/responses" || path == "/v1/messages" ||
+                            path == "/v1/chat/completions" || path == "/v1/completions";
+    if (method == "POST" && takes_json && !is_whole_object(body)) {
+        send_json(cfd, 400, "Bad Request",
+                  "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the request body is not a complete JSON object\"}}");
         ::close(cfd);
         return;
     }

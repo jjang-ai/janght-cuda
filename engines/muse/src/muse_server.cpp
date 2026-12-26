@@ -78,6 +78,32 @@ static bool send_str(int fd, const std::string& s) {
     return true;
 }
 
+// False if the body isn't one whole JSON object, for example because Content-Length is too short or missing.
+// Looks at brackets and strings only: the fields are read later.
+static bool is_whole_object(const std::string& s) {
+    std::string open; // closing brackets still to come
+    bool in_string = false, ended = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_string) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_string = false;
+        } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        } else if (ended || (open.empty() && c != '{')) {
+            return false;
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            open += c == '{' ? '}' : ']';
+        } else if (c == '}' || c == ']') {
+            if (open.back() != c) return false;
+            open.pop_back();
+            ended = open.empty();
+        }
+    }
+    return ended;
+}
+
 static std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -405,6 +431,11 @@ int main(int argc, char** argv) {
             send_str(cfd, http_json(200, "OK",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_name) + "\",\"object\":\"model\",\"owned_by\":\"musej\"}]}"));
         } else if (req.rfind("POST /v1/token_completions", 0) == 0) {
+            if (!is_whole_object(body)) {
+                send_str(cfd, http_json(400, "Bad Request", "{\"error\":\"the request body is not a complete JSON object\"}"));
+                ::close(cfd);
+                continue;
+            }
             std::unordered_map<std::string, std::pair<size_t, size_t>> top_fields;
             const bool parsed_top = muse::json_fsm::JsonValue::scan_top_level_fields(body, top_fields);
             auto field_num = [&](const std::string& key, double def) -> double {

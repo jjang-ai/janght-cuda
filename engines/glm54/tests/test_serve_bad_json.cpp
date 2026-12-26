@@ -94,6 +94,12 @@ int main() {
         std::fflush(stdout);
         CHECK(has(post("/v1/chat/completions", body), "HTTP/1.1 "), "no answer");
     }
+    const std::string whole = R"({"max_tokens":8,"messages":[{"role":"user","content":"brackets ]} and \" in a text"}]})";
+    CHECK(has(post("/v1/chat/completions", whole + "\r\n"), "HTTP/1.1 200"), "a whole request is refused");
+    CHECK(has(post("/v1/none", ""), "HTTP/1.1 404"), "an unknown path is not a 404");
+    for (const char* path : {"/v1/chat/completions", "/v1/responses", "/v1/messages", "/tokenize"})
+        for (const std::string& cut : {whole.substr(0, whole.size() - 3), whole.substr(0, 20), std::string(), whole + "}"})
+            CHECK(has(post(path, cut), "HTTP/1.1 400"), "%s answered %s", path, cut.c_str());
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
