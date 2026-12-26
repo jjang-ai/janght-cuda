@@ -144,6 +144,7 @@ void k_loop_damp_gate(
         dot = fmaf(ny, wf.y, dot);
     }
     dot = warp_sum_f32(dot);
+    __syncthreads();  // before the sums overwrite the value that all threads read
     if ((threadIdx.x & 31) == 0) sw[threadIdx.x >> 5] = dot;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -3625,6 +3626,7 @@ void k_mla_decode_m1_short(
         lsum += w;
     }
     lsum = warp_sum_f32(lsum);
+    __syncthreads();  // before the sums overwrite the value that all threads read
     if (lane == 0) s_red[wid] = lsum;
     __syncthreads();
     if (tid == 0) {

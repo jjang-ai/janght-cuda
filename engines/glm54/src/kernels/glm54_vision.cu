@@ -218,6 +218,7 @@ __global__ void k_vis_layernorm_gelu(
         var = fmaf(d, d, var);
     }
     var = warp_sum_f32(var);
+    __syncthreads();  // before the sums overwrite the value that all threads read
     if ((threadIdx.x & 31) == 0) sw[threadIdx.x >> 5] = var;
     __syncthreads();
     if (threadIdx.x == 0) {

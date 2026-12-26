@@ -537,6 +537,7 @@ __global__ void k_logprobs_shard_stats(
     for (int v = tid; v < V_local; v += 256) {
         sexp += exp(static_cast<double>(lrow[v]) - rmax);
     }
+    __syncthreads();  // before the sums overwrite the value that all threads read
     sm_m[tid] = sexp;
     __syncthreads();
     for (int st = 128; st > 0; st >>= 1) {
