@@ -1068,6 +1068,12 @@ bool Glm54Engine::run_physical_layer(
     return next_norm_fp16_ready;
 }
 
+// A lost message leaves this rank with other words or scores than the rest, and it can't leave the step alone. Stop instead of
+// answering with them. PCIe ranks share one process, so there is no link to lose.
+void Glm54Engine::need_sync(bool ok) {
+    if (!ok && !comm_.is_pcie_p2p()) die("Rank %d: an exchange with another rank failed, stopping. Restart all ranks.", w_.tp.rank);
+}
+
 void Glm54Engine::lm_head_and_select(
     const __nv_bfloat16* d_norm_h,
     int M,
@@ -1102,7 +1108,7 @@ void Glm54Engine::lm_head_and_select(
             std::vector<uint16_t> tmp_all(static_cast<size_t>(kChunkElems) * w_.tp.world_size);
             for (int off = 0; off < V_sh; off += kChunkElems) {
                 int take = std::min(kChunkElems, V_sh - off);
-                comm_.allgather_small(h_logits_sh_.data() + off, tmp_all.data(), static_cast<size_t>(take) * 2);
+                need_sync(comm_.allgather_small(h_logits_sh_.data() + off, tmp_all.data(), static_cast<size_t>(take) * 2));
                 if (w_.tp.rank == 0) {
                     for (int r = 0; r < w_.tp.world_size; ++r) {
                         std::memcpy(all_bf16.data() + static_cast<size_t>(r) * V_sh + off,
@@ -1138,7 +1144,7 @@ void Glm54Engine::lm_head_and_select(
                 for (int m = 0; m < M; ++m) out_greedy[m] = local[m].id;
             } else {
                 Pair all[4 * 64]{};
-                comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair));
+                need_sync(comm_.allgather_small(local, all, static_cast<size_t>(M) * sizeof(Pair)));
                 for (int m = 0; m < M; ++m) {
                     Pair best = all[m];
                     for (int r = 1; r < w_.tp.world_size; ++r) {
@@ -1582,7 +1588,7 @@ int Glm54Engine::worker_loop() {
 
     for (;;) {
         uint32_t op = kOpShutdown;
-        if (!comm_.recv_op(&op)) break;
+        if (!comm_.recv_op(&op)) return 1;
         if (op == kOpShutdown) break;
 
         if (op == kOpDecodeM1 || op == kOpDecodeSmall) {
@@ -1590,12 +1596,12 @@ int Glm54Engine::worker_loop() {
             bool do_logits = true, full_logits = false;
             if (op == kOpDecodeM1) {
                 int32_t pkt[5]{}; // {tot_kv, do_logits, full_logits, tok0, pos0}
-                if (!comm_.bcast_step(pkt, sizeof(pkt))) break;
+                if (!comm_.bcast_step(pkt, sizeof(pkt))) return 1;
                 M = 1; tot_kv = pkt[0]; do_logits = pkt[1] != 0; full_logits = pkt[2] != 0;
                 toks[0] = pkt[3]; poss[0] = pkt[4];
             } else {
                 int32_t pkt[5 + 32]{}; // {M, tot_kv, do_logits, full_logits, pos0, toks[32]} = 148B <= 232B RDMA inline!
-                if (!comm_.bcast_step(pkt, sizeof(pkt))) break;
+                if (!comm_.bcast_step(pkt, sizeof(pkt))) return 1;
                 M = pkt[0]; tot_kv = pkt[1]; do_logits = pkt[2] != 0; full_logits = pkt[3] != 0;
                 const int32_t pos0 = pkt[4];
                 std::memcpy(toks.data(), pkt + 5, static_cast<size_t>(M) * sizeof(int32_t));
@@ -1614,17 +1620,17 @@ int Glm54Engine::worker_loop() {
             cur_kv_len_ = tot_kv;
         } else if (op == kOpPrefillStep || op == kOpDecodeStep) {
             int32_t hdr[5]{}; // {M, total_kv_after, compute_logits, need_full_logits, has_tree}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             int M = hdr[0], tot_kv = hdr[1];
             bool do_logits = hdr[2] != 0;
             bool full_logits = hdr[3] != 0;
             bool has_tree = hdr[4] != 0;
-            if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
-            if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M) * sizeof(int32_t))) break;
+            if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M) * sizeof(int32_t))) return 1;
+            if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M) * sizeof(int32_t))) return 1;
             int32_t kv_slots[64]{}, tree_pars[64]{};
             if (has_tree && M <= 64) {
-                if (!comm_.bcast_step(kv_slots,  static_cast<size_t>(M) * sizeof(int32_t))) break;
-                if (!comm_.bcast_step(tree_pars, static_cast<size_t>(M) * sizeof(int32_t))) break;
+                if (!comm_.bcast_step(kv_slots,  static_cast<size_t>(M) * sizeof(int32_t))) return 1;
+                if (!comm_.bcast_step(tree_pars, static_cast<size_t>(M) * sizeof(int32_t))) return 1;
             }
             int32_t greedy_out[64]{};
             if (full_logits && dummy_logits.empty()) dummy_logits.resize(kVocabSize);
@@ -1655,7 +1661,7 @@ int Glm54Engine::worker_loop() {
             cur_kv_len_ = tot_kv;
         } else if (op == kOpMtpDraft) {
             int32_t hdr[4]{}; // {tok_id, pos_id, total_kv_after, prev_h_slot} (-1 => use d_mtp_h_)
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             const __nv_bfloat16* prev_h = (hdr[3] < 0)
                 ? d_mtp_h_
                 : (d_mtp_prev_h_ + static_cast<size_t>(hdr[3]) * kHiddenSize);
@@ -1663,16 +1669,16 @@ int Glm54Engine::worker_loop() {
             cur_mtp_kv_ = hdr[2];
         } else if (op == kOpMtpPrefill) {
             int32_t hdr[2]{}; // {M_mtp, total_kv_after}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             int M_mtp = hdr[0], tot_kv = hdr[1];
-            if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M_mtp) * sizeof(int32_t))) break;
-            if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M_mtp) * sizeof(int32_t))) break;
+            if (!comm_.bcast_step(toks.data(), static_cast<size_t>(M_mtp) * sizeof(int32_t))) return 1;
+            if (!comm_.bcast_step(poss.data(), static_cast<size_t>(M_mtp) * sizeof(int32_t))) return 1;
             // d_cycle_in_ holds the saved target pre-norm d_h_[0..M_mtp-1] from the preceding kOpPrefillStep!
             run_mtp_prefill(toks.data(), d_cycle_in_, poss.data(), M_mtp, tot_kv);
             cur_mtp_kv_ = tot_kv;
         } else if (op == kOpResetKv) {
             int32_t new_kv = 0;
-            if (!comm_.bcast_step(&new_kv, sizeof(new_kv))) break;
+            if (!comm_.bcast_step(&new_kv, sizeof(new_kv))) return 1;
             cur_kv_len_ = new_kv;
             cur_mtp_kv_ = std::min(cur_mtp_kv_, new_kv);
         } else if (op == kOpSavePrefix) {
@@ -1687,7 +1693,7 @@ int Glm54Engine::worker_loop() {
             cudaStreamSynchronize(stream_);
         } else if (op == kOpLoadPrefix) {
             int32_t hdr[2]{}; // {kv_len, run_replay_logits}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             cur_kv_len_ = hdr[0];
             const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
             if (!prefix_.swa_ring.empty()) {
@@ -1706,9 +1712,9 @@ int Glm54Engine::worker_loop() {
             }
         } else if (op == kOpEvalNll) {
             int32_t n_tok = 0;
-            if (!comm_.bcast_step(&n_tok, sizeof(n_tok))) break;
+            if (!comm_.bcast_step(&n_tok, sizeof(n_tok))) return 1;
             std::vector<int32_t> ntoks(static_cast<size_t>(n_tok));
-            if (!comm_.bcast_step(ntoks.data(), static_cast<size_t>(n_tok) * sizeof(int32_t))) break;
+            if (!comm_.bcast_step(ntoks.data(), static_cast<size_t>(n_tok) * sizeof(int32_t))) return 1;
             if (dummy_logits.empty()) dummy_logits.resize(kVocabSize);
             cur_kv_len_ = 0;
             std::vector<int32_t> pbuf(max_chunk_);
@@ -1725,7 +1731,7 @@ int Glm54Engine::worker_loop() {
             }
         } else if (op == kOpDf2Commit) {
             int32_t hdr[2]{}; // {row_off (-1 => skip_kv), n_rows}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             if (df2_.active()) {
                 if (hdr[0] < 0) {
                     df2_.skip_kv(hdr[1]);
@@ -1736,10 +1742,10 @@ int Glm54Engine::worker_loop() {
             }
         } else if (op == kOpDf2Propose) {
             int32_t hdr[3]{}; // {prefix_len, depth, want_alt}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             int32_t p_ids[32]{};
             if (hdr[0] > 0 && hdr[0] <= 32) {
-                if (!comm_.bcast_step(p_ids, static_cast<size_t>(hdr[0]) * sizeof(int32_t))) break;
+                if (!comm_.bcast_step(p_ids, static_cast<size_t>(hdr[0]) * sizeof(int32_t))) return 1;
             }
             if (df2_.active()) {
                 std::vector<int32_t> d_ids, a_ids;
@@ -1750,11 +1756,11 @@ int Glm54Engine::worker_loop() {
             }
         } else if (op == kOpDf2Reset) {
             int32_t new_kv = 0;
-            if (!comm_.bcast_step(&new_kv, sizeof(new_kv))) break;
+            if (!comm_.bcast_step(&new_kv, sizeof(new_kv))) return 1;
             if (df2_.active()) df2_.truncate_kv(new_kv);
         } else if (op == kOpDf2ResetCommit) {
             int32_t hdr[7]{}; // {new_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, copy_n_slots}
-            if (!comm_.bcast_step(hdr, sizeof(hdr))) break;
+            if (!comm_.bcast_step(hdr, sizeof(hdr))) return 1;
             if (hdr[2] >= 0 && hdr[3] >= 0 && hdr[6] > 0) {
                 kernels::copy_kv_tree_slot(
                     d_kv_main_, d_kv_swa_, d_idx_k_, df2_.active() ? d_df2_taps_ : nullptr,
@@ -1799,36 +1805,36 @@ int Glm54Engine::generate(
         const bool has_tree = (kv_slots != nullptr && tree_pars != nullptr && M <= 64);
         if (w_.tp.world_size > 1) {
             if (op == kOpDecodeStep && M == 1 && !has_tree) {
-                comm_.send_step(kOpDecodeM1);
+                need_sync(comm_.send_step(kOpDecodeM1));
                 int32_t pkt[5] = {tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, toks[0], poss[0]};
-                comm_.bcast_step(pkt, sizeof(pkt));
+                need_sync(comm_.bcast_step(pkt, sizeof(pkt)));
             } else if (op == kOpDecodeStep && M <= 32 && !has_tree) {
                 bool contig_pos = true;
                 for (int i = 1; i < M; ++i) {
                     if (poss[i] != poss[0] + i) { contig_pos = false; break; }
                 }
                 if (contig_pos) {
-                    comm_.send_step(kOpDecodeSmall);
+                    need_sync(comm_.send_step(kOpDecodeSmall));
                     int32_t pkt[5 + 32]{}; // 148B <= 232B RDMA inline!
                     pkt[0] = M; pkt[1] = tot_kv; pkt[2] = do_logits ? 1 : 0; pkt[3] = full_logits ? 1 : 0; pkt[4] = poss[0];
                     std::memcpy(pkt + 5, toks, static_cast<size_t>(M) * sizeof(int32_t));
-                    comm_.bcast_step(pkt, sizeof(pkt));
+                    need_sync(comm_.bcast_step(pkt, sizeof(pkt)));
                 } else {
-                    comm_.send_step(op);
+                    need_sync(comm_.send_step(op));
                     int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, 0};
-                    comm_.bcast_step(hdr, sizeof(hdr));
-                    comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
-                    comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+                    need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                    need_sync(comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t)));
+                    need_sync(comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t)));
                 }
             } else {
-                comm_.send_step(op);
+                need_sync(comm_.send_step(op));
                 int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, has_tree ? 1 : 0};
-                comm_.bcast_step(hdr, sizeof(hdr));
-                comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
-                comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                need_sync(comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t)));
+                need_sync(comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t)));
                 if (has_tree) {
-                    comm_.bcast_step(const_cast<int32_t*>(kv_slots),  static_cast<size_t>(M) * sizeof(int32_t));
-                    comm_.bcast_step(const_cast<int32_t*>(tree_pars), static_cast<size_t>(M) * sizeof(int32_t));
+                    need_sync(comm_.bcast_step(const_cast<int32_t*>(kv_slots),  static_cast<size_t>(M) * sizeof(int32_t)));
+                    need_sync(comm_.bcast_step(const_cast<int32_t*>(tree_pars), static_cast<size_t>(M) * sizeof(int32_t)));
                 }
             }
         }
@@ -1893,9 +1899,9 @@ int Glm54Engine::generate(
 
     if (exact_replay) {
         if (w_.tp.world_size > 1) {
-            comm_.send_step(kOpLoadPrefix);
+            need_sync(comm_.send_step(kOpLoadPrefix));
             int32_t hdr[2] = {cached, need_full_logits ? 2 : 1};
-            comm_.bcast_step(hdr, sizeof(hdr));
+            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
         }
         cur_kv_len_ = cached;
         swa_lo_ = prefix_.swa_lo;
@@ -1910,12 +1916,12 @@ int Glm54Engine::generate(
         next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, prompt_len, rng) : g;
     } else {
         if (w_.tp.world_size > 1) {
-            comm_.send_step(kOpResetKv);
+            need_sync(comm_.send_step(kOpResetKv));
             int32_t new_kv = cached;
-            comm_.bcast_step(&new_kv, sizeof(new_kv));
+            need_sync(comm_.bcast_step(&new_kv, sizeof(new_kv)));
             if (df2_.active()) {
-                comm_.send_step(kOpDf2Reset);
-                comm_.bcast_step(&new_kv, sizeof(new_kv));
+                need_sync(comm_.send_step(kOpDf2Reset));
+                need_sync(comm_.bcast_step(&new_kv, sizeof(new_kv)));
             }
         }
         cur_kv_len_ = cached;
@@ -1947,9 +1953,9 @@ int Glm54Engine::generate(
                 const int chunk_end = p + mc;
                 if (chunk_end <= win_start) {
                     if (w_.tp.world_size > 1) {
-                        comm_.send_step(kOpDf2Commit);
+                        need_sync(comm_.send_step(kOpDf2Commit));
                         int32_t hdr[2] = {-1, mc};
-                        comm_.bcast_step(hdr, sizeof(hdr));
+                        need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                     }
                     df2_.skip_kv(mc);
                 } else {
@@ -1960,17 +1966,17 @@ int Glm54Engine::generate(
                     const int n_commit      = chunk_end - commit_start;
                     if (pre_skip > 0) {
                         if (w_.tp.world_size > 1) {
-                            comm_.send_step(kOpDf2Commit);
+                            need_sync(comm_.send_step(kOpDf2Commit));
                             int32_t hdr[2] = {-1, pre_skip};
-                            comm_.bcast_step(hdr, sizeof(hdr));
+                            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                         }
                         df2_.skip_kv(pre_skip);
                     }
                     if (n_commit > 0) {
                         if (w_.tp.world_size > 1) {
-                            comm_.send_step(kOpDf2Commit);
+                            need_sync(comm_.send_step(kOpDf2Commit));
                             int32_t hdr[2] = {row_off, n_commit};
-                            comm_.bcast_step(hdr, sizeof(hdr));
+                            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                         }
                         df2_.commit_taps(d_df2_taps_ + static_cast<size_t>(row_off) * kDf2NumTaps * kHiddenSize,
                                          n_commit, stream_);
@@ -1985,11 +1991,11 @@ int Glm54Engine::generate(
                     for (int i = 0; i < m_mtp; ++i) mpos[i] = p + i + mtp_pos_shift;
                     int tot_mkv = p + m_mtp + mtp_pos_shift;
                     if (w_.tp.world_size > 1) {
-                        comm_.send_step(kOpMtpPrefill);
+                        need_sync(comm_.send_step(kOpMtpPrefill));
                         int32_t hdr[2] = {m_mtp, tot_mkv};
-                        comm_.bcast_step(hdr, sizeof(hdr));
-                        comm_.bcast_step(const_cast<int32_t*>(prompt_tokens + p + 1), static_cast<size_t>(m_mtp) * sizeof(int32_t));
-                        comm_.bcast_step(mpos.data(), static_cast<size_t>(m_mtp) * sizeof(int32_t));
+                        need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                        need_sync(comm_.bcast_step(const_cast<int32_t*>(prompt_tokens + p + 1), static_cast<size_t>(m_mtp) * sizeof(int32_t)));
+                        need_sync(comm_.bcast_step(mpos.data(), static_cast<size_t>(m_mtp) * sizeof(int32_t)));
                     }
                     run_mtp_prefill(prompt_tokens + p + 1, d_cycle_in_, mpos.data(), m_mtp, tot_mkv);
                     cur_mtp_kv_ = tot_mkv;
@@ -2005,7 +2011,7 @@ int Glm54Engine::generate(
         // Save exact prompt checkpoint (including Cycle-1 SWA-128 ring!) for instant 0-ULP replay!
         if (use_cache) {
             const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
-            if (w_.tp.world_size > 1) comm_.send_step(kOpSavePrefix);
+            if (w_.tp.world_size > 1) need_sync(comm_.send_step(kOpSavePrefix));
             prefix_.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
             prefix_.kv_len = static_cast<int>(prompt_len);
             prefix_.swa_lo = std::max(swa_lo_, static_cast<int>(prompt_len) - kLoopSwaCap);
@@ -2031,9 +2037,9 @@ int Glm54Engine::generate(
         df2_ctrl_.reset(63, /*enable_tree=*/false);
         if (exact_replay) {
             if (w_.tp.world_size > 1) {
-                comm_.send_step(kOpDf2Reset);
+                need_sync(comm_.send_step(kOpDf2Reset));
                 int32_t rk = cached;
-                comm_.bcast_step(&rk, sizeof(rk));
+                need_sync(comm_.bcast_step(&rk, sizeof(rk)));
             }
             df2_.truncate_kv(cached);
         }
@@ -2093,10 +2099,10 @@ int Glm54Engine::generate(
                 const int K1 = std::min(max_df2_k, rem - 1);
                 int32_t p1_ids[1] = {next_tok};
                 if (w_.tp.world_size > 1) {
-                    comm_.send_step(kOpDf2Propose);
+                    need_sync(comm_.send_step(kOpDf2Propose));
                     int32_t hdr[3] = {1, K1, 1};
-                    comm_.bcast_step(hdr, sizeof(hdr));
-                    comm_.bcast_step(p1_ids, sizeof(p1_ids));
+                    need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                    need_sync(comm_.bcast_step(p1_ids, sizeof(p1_ids)));
                 }
                 df2_.propose(p1_ids, 1, K1, 0.0f, 0.0f, 0ULL, cur_kv_len_,
                              df2_draft, &df2_alt, &df2_margins, &df2_probs, stream_);
@@ -2117,10 +2123,10 @@ int Glm54Engine::generate(
                                 df2_draft[4], df2_draft[5], df2_draft[6]
                             };
                             if (w_.tp.world_size > 1) {
-                                comm_.send_step(kOpDf2Propose);
+                                need_sync(comm_.send_step(kOpDf2Propose));
                                 int32_t hdr[3] = {8, K2, 1};
-                                comm_.bcast_step(hdr, sizeof(hdr));
-                                comm_.bcast_step(p2_ids, sizeof(p2_ids));
+                                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                                need_sync(comm_.bcast_step(p2_ids, sizeof(p2_ids)));
                             }
                             df2_.propose(p2_ids, 8, K2, 0.0f, 0.0f, 0ULL, cur_kv_len_ + 7,
                                          df2_draft2, nullptr, nullptr, &df2_probs2, stream_);
@@ -2140,10 +2146,10 @@ int Glm54Engine::generate(
                                         df2_draft[11], df2_draft[12], df2_draft[13]
                                     };
                                     if (w_.tp.world_size > 1) {
-                                        comm_.send_step(kOpDf2Propose);
+                                        need_sync(comm_.send_step(kOpDf2Propose));
                                         int32_t hdr[3] = {15, K3, 1};
-                                        comm_.bcast_step(hdr, sizeof(hdr));
-                                        comm_.bcast_step(p3_ids, sizeof(p3_ids));
+                                        need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                                        need_sync(comm_.bcast_step(p3_ids, sizeof(p3_ids)));
                                     }
                                     std::vector<int32_t> df2_draft3;
                                     std::vector<float>   df2_probs3;
@@ -2160,10 +2166,10 @@ int Glm54Engine::generate(
                                             p4_ids[0] = next_tok;
                                             for (int j = 0; j < 21; ++j) p4_ids[j + 1] = df2_draft[j];
                                             if (w_.tp.world_size > 1) {
-                                                comm_.send_step(kOpDf2Propose);
+                                                need_sync(comm_.send_step(kOpDf2Propose));
                                                 int32_t hdr[3] = {22, K4, 1};
-                                                comm_.bcast_step(hdr, sizeof(hdr));
-                                                comm_.bcast_step(p4_ids, sizeof(p4_ids));
+                                                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                                                need_sync(comm_.bcast_step(p4_ids, sizeof(p4_ids)));
                                             }
                                             std::vector<int32_t> df2_draft4;
                                             std::vector<float>   df2_probs4;
@@ -2236,10 +2242,10 @@ int Glm54Engine::generate(
                             pb_ids[btree_j + 1] = df2_alt[btree_j];
                             const int pb_len = btree_j + 2;
                             if (w_.tp.world_size > 1) {
-                                comm_.send_step(kOpDf2Propose);
+                                need_sync(comm_.send_step(kOpDf2Propose));
                                 int32_t hdr[3] = {pb_len, max_b_extra, 1};
-                                comm_.bcast_step(hdr, sizeof(hdr));
-                                comm_.bcast_step(pb_ids, static_cast<size_t>(pb_len) * sizeof(int32_t));
+                                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                                need_sync(comm_.bcast_step(pb_ids, static_cast<size_t>(pb_len) * sizeof(int32_t)));
                             }
                             std::vector<int32_t> bd_out;
                             std::vector<float>   bd_probs;
@@ -2406,17 +2412,17 @@ int Glm54Engine::generate(
 
             if (stopped) {
                 if (reset_kv >= 0 && w_.tp.world_size > 1) {
-                    comm_.send_step(kOpResetKv);
-                    comm_.bcast_step(&reset_kv, sizeof(reset_kv));
+                    need_sync(comm_.send_step(kOpResetKv));
+                    need_sync(comm_.bcast_step(&reset_kv, sizeof(reset_kv)));
                 }
                 break;
             }
             // Fused CopyTreeSpan + ResetKv + Commit `accepted + 1` verified target taps in 1 single RPC!
             const int n_commit = accepted + 1;
             if (w_.tp.world_size > 1) {
-                comm_.send_step(kOpDf2ResetCommit);
+                need_sync(comm_.send_step(kOpDf2ResetCommit));
                 int32_t hdr[7] = {reset_kv, n_commit, copy_src_kv, copy_dst_kv, copy_src_tap, copy_dst_tap, copy_n_slots};
-                comm_.bcast_step(hdr, sizeof(hdr));
+                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
             }
             if (copy_src_kv >= 0 && copy_dst_kv >= 0 && copy_n_slots > 0) {
                 kernels::copy_kv_tree_slot(
@@ -2452,9 +2458,9 @@ int Glm54Engine::generate(
                 int mpos = mtp_base_pos - 1 + k + mtp_pos_shift;
                 if (mpos < 0) mpos = 0;
                 if (w_.tp.world_size > 1) {
-                    comm_.send_step(kOpMtpDraft);
+                    need_sync(comm_.send_step(kOpMtpDraft));
                     int32_t hdr[4] = {draft_toks[k], mpos, mpos + 1, slot_arg};
-                    comm_.bcast_step(hdr, sizeof(hdr));
+                    need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                 }
                 const __nv_bfloat16* prev_h = (k == 0)
                     ? (d_mtp_prev_h_ + static_cast<size_t>(prev_h_slot) * kHiddenSize)
@@ -2487,8 +2493,8 @@ int Glm54Engine::generate(
                     prev_h_slot = i;
                     int new_kv = mtp_base_pos + i + 1;
                     if (w_.tp.world_size > 1) {
-                        comm_.send_step(kOpResetKv);
-                        comm_.bcast_step(&new_kv, sizeof(new_kv));
+                        need_sync(comm_.send_step(kOpResetKv));
+                        need_sync(comm_.bcast_step(&new_kv, sizeof(new_kv)));
                     }
                     cur_kv_len_ = new_kv;
                     if (emit(next_tok)) stopped = true;
@@ -2556,15 +2562,15 @@ int Glm54Engine::generate_constrained(
                               int32_t* greedy_out, float* logits_out) {
         if (w_.tp.world_size > 1) {
             if (op == kOpDecodeStep && M == 1) {
-                comm_.send_step(kOpDecodeM1);
+                need_sync(comm_.send_step(kOpDecodeM1));
                 int32_t pkt[5] = {tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, toks[0], poss[0]};
-                comm_.bcast_step(pkt, sizeof(pkt));
+                need_sync(comm_.bcast_step(pkt, sizeof(pkt)));
             } else {
-                comm_.send_step(op);
+                need_sync(comm_.send_step(op));
                 int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, full_logits ? 1 : 0, 0};
-                comm_.bcast_step(hdr, sizeof(hdr));
-                comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
-                comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+                need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+                need_sync(comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t)));
+                need_sync(comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t)));
             }
         }
         forward_106_layers(toks, poss, M, tot_kv, do_logits, greedy_out, logits_out,
@@ -2649,9 +2655,9 @@ int Glm54Engine::generate_constrained(
 
     if (exact_replay) {
         if (w_.tp.world_size > 1) {
-            comm_.send_step(kOpLoadPrefix);
+            need_sync(comm_.send_step(kOpLoadPrefix));
             int32_t hdr[2] = {cached, 2};
-            comm_.bcast_step(hdr, sizeof(hdr));
+            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
         }
         cur_kv_len_ = cached;
         swa_lo_ = prefix_.swa_lo;
@@ -2665,12 +2671,12 @@ int Glm54Engine::generate_constrained(
         lm_head_and_select(d_final_h_, 1, &g, full_logits.data());
     } else {
         if (w_.tp.world_size > 1) {
-            comm_.send_step(kOpResetKv);
+            need_sync(comm_.send_step(kOpResetKv));
             int32_t new_kv = cached;
-            comm_.bcast_step(&new_kv, sizeof(new_kv));
+            need_sync(comm_.bcast_step(&new_kv, sizeof(new_kv)));
             if (df2_.active()) {
-                comm_.send_step(kOpDf2Reset);
-                comm_.bcast_step(&new_kv, sizeof(new_kv));
+                need_sync(comm_.send_step(kOpDf2Reset));
+                need_sync(comm_.bcast_step(&new_kv, sizeof(new_kv)));
             }
         }
         cur_kv_len_ = cached;
@@ -2695,9 +2701,9 @@ int Glm54Engine::generate_constrained(
                 const int chunk_end = p + mc;
                 if (chunk_end <= win_start) {
                     if (w_.tp.world_size > 1) {
-                        comm_.send_step(kOpDf2Commit);
+                        need_sync(comm_.send_step(kOpDf2Commit));
                         int32_t hdr[2] = {-1, mc};
-                        comm_.bcast_step(hdr, sizeof(hdr));
+                        need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                     }
                     df2_.skip_kv(mc);
                 } else {
@@ -2708,17 +2714,17 @@ int Glm54Engine::generate_constrained(
                     const int n_commit      = chunk_end - commit_start;
                     if (pre_skip > 0) {
                         if (w_.tp.world_size > 1) {
-                            comm_.send_step(kOpDf2Commit);
+                            need_sync(comm_.send_step(kOpDf2Commit));
                             int32_t hdr[2] = {-1, pre_skip};
-                            comm_.bcast_step(hdr, sizeof(hdr));
+                            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                         }
                         df2_.skip_kv(pre_skip);
                     }
                     if (n_commit > 0) {
                         if (w_.tp.world_size > 1) {
-                            comm_.send_step(kOpDf2Commit);
+                            need_sync(comm_.send_step(kOpDf2Commit));
                             int32_t hdr[2] = {row_off, n_commit};
-                            comm_.bcast_step(hdr, sizeof(hdr));
+                            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
                         }
                         df2_.commit_taps(d_df2_taps_ + static_cast<size_t>(row_off) * kDf2NumTaps * kHiddenSize,
                                          n_commit, stream_);
@@ -2730,7 +2736,7 @@ int Glm54Engine::generate_constrained(
 
         if (use_cache) {
             const size_t swa_elems = static_cast<size_t>(kLoopCoreLayers) * local_swa_cap_ * kKvCompDim;
-            if (w_.tp.world_size > 1) comm_.send_step(kOpSavePrefix);
+            if (w_.tp.world_size > 1) need_sync(comm_.send_step(kOpSavePrefix));
             prefix_.tokens.assign(prompt_tokens, prompt_tokens + prompt_len);
             prefix_.kv_len = static_cast<int>(prompt_len);
             prefix_.swa_lo = std::max(swa_lo_, static_cast<int>(prompt_len) - kLoopSwaCap);
@@ -2800,20 +2806,20 @@ int Glm54Engine::bench_batch(
     auto bcast_run = [&](WorkerOp op, const int32_t* toks, const int32_t* poss,
                          int M, int tot_kv, bool do_logits, int32_t* greedy_out) {
         if (w_.tp.world_size > 1) {
-            comm_.send_step(op);
+            need_sync(comm_.send_step(op));
             int32_t hdr[5] = {M, tot_kv, do_logits ? 1 : 0, 0, 0};
-            comm_.bcast_step(hdr, sizeof(hdr));
-            comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t));
-            comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t));
+            need_sync(comm_.bcast_step(hdr, sizeof(hdr)));
+            need_sync(comm_.bcast_step(const_cast<int32_t*>(toks), static_cast<size_t>(M) * sizeof(int32_t)));
+            need_sync(comm_.bcast_step(const_cast<int32_t*>(poss), static_cast<size_t>(M) * sizeof(int32_t)));
         }
         forward_106_layers(toks, poss, M, tot_kv, do_logits, greedy_out, nullptr);
         cur_kv_len_ = tot_kv;
     };
 
     if (w_.tp.world_size > 1) {
-        comm_.send_step(kOpResetKv);
+        need_sync(comm_.send_step(kOpResetKv));
         int32_t z = 0;
-        comm_.bcast_step(&z, sizeof(z));
+        need_sync(comm_.bcast_step(&z, sizeof(z)));
     }
     cur_kv_len_ = 0;
 
@@ -2864,9 +2870,9 @@ int Glm54Engine::eval_nll(const int32_t* tokens, size_t len, double* out_mean_nl
 
     const int32_t n_tok = static_cast<int32_t>(len);
     if (w_.tp.world_size > 1) {
-        comm_.send_step(kOpEvalNll);
-        comm_.bcast_step(const_cast<int32_t*>(&n_tok), sizeof(n_tok));
-        comm_.bcast_step(const_cast<int32_t*>(tokens), static_cast<size_t>(n_tok) * sizeof(int32_t));
+        need_sync(comm_.send_step(kOpEvalNll));
+        need_sync(comm_.bcast_step(const_cast<int32_t*>(&n_tok), sizeof(n_tok)));
+        need_sync(comm_.bcast_step(const_cast<int32_t*>(tokens), static_cast<size_t>(n_tok) * sizeof(int32_t)));
     }
 
     std::vector<float> full_logits(kVocabSize);

@@ -102,6 +102,7 @@ bool AdaptiveDraftController::should_chain_fourth_block(int, bool, const std::ve
 int AdaptiveDraftController::build_same_m_tree(int, int, int32_t, const std::vector<int32_t>&, const std::vector<int32_t>&, const std::vector<float>&, const std::vector<float>&, int32_t*, int32_t*, int32_t*, int32_t*, int*, int*) const { return 0; }
 void AdaptiveDraftController::observe_spec(int, int, double, double, bool, bool, bool) {}
 namespace comm { DirectComm::~DirectComm() {} bool DirectComm::send_step(uint32_t) { return true; } bool DirectComm::bcast_step(void*, size_t) { return true; } }
+void Glm54Engine::need_sync(bool) {}
 namespace kernels { void copy_kv_tree_slot(__nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, int, int, int, int, int, int, int, int, int, cudaStream_t, int) {} }
 } // namespace glm54
 using namespace glm54;

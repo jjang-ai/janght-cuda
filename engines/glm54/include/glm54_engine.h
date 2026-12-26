@@ -96,6 +96,7 @@ public:
     const comm::DirectComm&  comm()    const noexcept { return comm_; }
 
 private:
+    void need_sync(bool ok);  // ends the process if an exchange between ranks failed
     void forward_106_layers_body(
         int M,
         int total_kv_after,
