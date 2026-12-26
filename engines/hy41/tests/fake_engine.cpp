@@ -3,6 +3,7 @@
 // appends the prompt ids of each request to $FAKE_PROMPTS. $FAKE_DELAY_MS slows each token.
 #include "hy41_engine.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -19,11 +20,14 @@ ModelWeights::~ModelWeights() {}
 Hy41Engine::Hy41Engine() {}
 Hy41Engine::~Hy41Engine() {}
 bool Hy41Engine::init(const EngineConfig& cfg, std::string*) { cfg_ = cfg; return true; }
-void Hy41Engine::stop_workers() {}
+static std::atomic<bool> busy{false};
+void Hy41Engine::stop_workers() { if (busy) std::abort(); } // the real one would talk to the workers in the middle of a step
 
 bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingParams& sp,
                           std::vector<int32_t>& out, StepTiming* tm, std::function<bool(int32_t)> on_token) {
     static int request = 0;
+    busy = true;
+    struct Done { ~Done() { busy = false; } } done;
     out.clear();
     std::ofstream log(std::getenv("FAKE_PROMPTS"), std::ios::app);
     for (int32_t id : prompt) log << id << ' ';

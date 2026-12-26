@@ -187,6 +187,15 @@ int main(int argc, char** argv) {
 
     const bool default_dflash2 = opts.enable_dflash2;
 
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, host == "localhost" ? "127.0.0.1" : host.c_str(), &addr.sin_addr) != 1) {
+        // Going on would leave the address at 0.0.0.0, open to the whole network.
+        std::fprintf(stderr, "[muse_server] --host needs an IPv4 address or localhost, not \"%s\"\n", host.c_str());
+        return 1;
+    }
+
     muse::MuseEngine eng;
     std::string err;
     if (!eng.init(opts, &err)) {
@@ -197,10 +206,6 @@ int main(int argc, char** argv) {
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::bind(lfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 32) != 0) {
         std::fprintf(stderr, "[muse_server] bind/listen failed on %s:%d\n", host.c_str(), port);
         return 1;

@@ -47,6 +47,14 @@ def test_client_that_left_frees_the_engine():
         assert len(s.prompts()) == 2, s.prompts()
 
 
+def test_stop_while_answering():
+    """The first token takes 3 seconds, like a long prompt. The engine must not be freed under it."""
+    with Server(LONG, delay_ms=3000) as s, send_only(s.port, ASK):
+        time.sleep(0.5)
+        s.proc.send_signal(signal.SIGTERM)
+        assert s.proc.wait(timeout=10) == 0
+
+
 def test_client_that_stops_reading(timeout=2):
     """Built with a short limit. The stream is long enough to fill the socket buffers."""
     import cpu_server
@@ -86,6 +94,18 @@ def test_stops_while_busy():
         time.sleep(0.3)
         s.proc.send_signal(signal.SIGTERM)
         assert s.proc.wait(timeout=5) == 0
+
+
+def test_stops_when_the_client_stopped_reading():
+    """The stream is stuck in send(), which would only give up after 30 seconds."""
+    os.environ["HY41_SSE_PACE_MS"] = "0"
+    try:
+        with Server([*b"x" * 60000, EOS]) as s, send_only(s.port, dict(ASK, stream=True, max_tokens=60000)):
+            time.sleep(1)
+            s.proc.send_signal(signal.SIGTERM)
+            assert s.proc.wait(timeout=6) == 0
+    finally:
+        del os.environ["HY41_SSE_PACE_MS"]
 
 
 if __name__ == "__main__":

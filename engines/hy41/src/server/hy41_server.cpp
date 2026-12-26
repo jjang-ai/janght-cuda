@@ -510,6 +510,7 @@ struct ServerState {
     const ServerConfig& cfg;
 
     std::mutex eng_mu;
+    std::atomic<int> eng_fd{-1}; // the client whose reply holds eng_mu
     std::atomic<uint64_t> req_counter{1};
     std::atomic<int> active_prefills{0};
     std::atomic<int> active_conns{0};
@@ -808,6 +809,11 @@ static void handle_client(int cfd, ServerState& st) {
     PrefillGuard pf_guard(st.active_prefills);
     std::lock_guard<std::mutex> lk(st.eng_mu);
     if (g_stop.load() || client_gone(cfd)) return; // left while waiting for its turn
+    struct FdGuard {
+        std::atomic<int>& f;
+        ~FdGuard() { f.store(-1); }
+    } fg{st.eng_fd};
+    st.eng_fd.store(cfd);
 
     const std::string think_end_tag = "</think:opensource>";
 
@@ -1123,6 +1129,14 @@ int run_http_server(Hy41Engine& engine, const Hy41Tokenizer& tok, const ServerCo
     }
 
     ::close(lfd);
+    // A request that is reading a long prompt only notices the stop at its next token. The engine must outlive it.
+    // If that takes over 2 s, the reply may be stuck in send() to a client that stopped reading: end that connection.
+    for (int w = 0; !state.eng_mu.try_lock(); ++w) {
+        const int fd = w >= 200 ? state.eng_fd.load() : -1;
+        if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    state.eng_mu.unlock();
     for (int w = 0; w < 200 && state.active_conns.load(std::memory_order_relaxed) > 0; ++w) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }

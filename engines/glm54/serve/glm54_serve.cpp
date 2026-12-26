@@ -2830,6 +2830,15 @@ int main(int argc, char** argv) {
     cfg.peers             = peers.empty() ? nullptr : peers.c_str();
     cfg.verbs             = verbs.empty() ? nullptr : verbs.c_str();
 
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, host == "localhost" ? "127.0.0.1" : host.c_str(), &addr.sin_addr) != 1) {
+        // Going on would leave the address at 0.0.0.0, open to the whole network.
+        std::fprintf(stderr, "glm54_serve: --host needs an IPv4 address or localhost, not \"%s\"\n", host.c_str());
+        return 1;
+    }
+
     HfBpeTokenizer tok;
     if (!tok.load(tok_path)) {
         std::fprintf(stderr, "glm54_serve: failed loading tokenizer %s\n", tok_path.c_str());
@@ -2841,10 +2850,6 @@ int main(int argc, char** argv) {
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int yes = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
     if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 64) != 0) {
         std::fprintf(stderr, "glm54_serve: bind/listen %s:%d failed\n", host.c_str(), port);
         glm54_engine_close(eng);
@@ -2856,6 +2861,8 @@ int main(int argc, char** argv) {
 
     std::mutex eng_mu;
     std::atomic<int> active_conns{0};
+    std::mutex conns_mu;
+    std::vector<int> conns; // a second descriptor of every open connection, to end it at the stop
     const timeval io_timeout{g_client_timeout_sec, 0};
     while (!g_stop.load()) {
         pollfd pf{lfd, POLLIN, 0};
@@ -2869,14 +2876,26 @@ int main(int argc, char** argv) {
         ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
         active_conns.fetch_add(1, std::memory_order_relaxed);
-        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns]() {
+        std::thread([cfd, eng, &tok, &eng_mu, &model_name, &active_conns, &conns_mu, &conns]() {
+            const int fd2 = ::dup(cfd);
+            { std::lock_guard<std::mutex> lk(conns_mu); conns.push_back(fd2); }
             handle_client(cfd, eng, tok, eng_mu, model_name);
+            {
+                std::lock_guard<std::mutex> lk(conns_mu);
+                conns.erase(std::find(conns.begin(), conns.end(), fd2));
+                ::close(fd2);
+            }
             active_conns.fetch_sub(1, std::memory_order_relaxed);
         }).detach();
     }
 
     ::close(lfd);
-    while (active_conns.load(std::memory_order_relaxed) > 0) {
+    // After 2 s, end what is left: a silent client, or a reply stuck in send(), would hold up the stop for 30 s.
+    for (int w = 0; active_conns.load(std::memory_order_relaxed) > 0; ++w) {
+        if (w >= 200) {
+            std::lock_guard<std::mutex> lk(conns_mu);
+            for (int fd : conns) ::shutdown(fd, SHUT_RDWR);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     glm54_engine_close(eng);
