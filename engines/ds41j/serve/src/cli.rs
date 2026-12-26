@@ -346,6 +346,16 @@ pub fn parse_cli_args(args: &[String], env_max_slots: Option<&str>) -> Result<Se
 
     if !cfg.worker_mode {
         validate_bind_addr(&cfg.bind_addr, cfg.allow_remote_bind)?;
+        // A pack needs its real vocabulary. Byte IDs are only for scaffold tests.
+        if !cfg.allow_scaffold && cfg.tokenizer.is_none() {
+            if let Some(pack) = &cfg.pack_path {
+                let path = Path::new(pack).with_file_name("tokenizer.json");
+                if !path.is_file() {
+                    return Err("no tokenizer.json beside --pack, supply --tokenizer".to_string());
+                }
+                cfg.tokenizer = Some(path.to_string_lossy().into_owned());
+            }
+        }
     }
 
     Ok(cfg)
