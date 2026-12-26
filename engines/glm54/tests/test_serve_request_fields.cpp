@@ -101,6 +101,19 @@ static std::string send_raw(const std::string& r, size_t step) {
     return out;
 }
 int main() {
+    {
+        char path[] = "/tmp/glm54_cut_XXXXXX";
+        ::close(::mkstemp(path));
+        const std::string full = R"({"added_tokens":[],"model":{"vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]}})";
+        HfBpeTokenizer probe;
+        std::ofstream(path) << full << "\n";
+        CHECK(probe.load(path) && probe.encode("ab") == std::vector<int32_t>{2}, "full tokenizer should merge ab");
+        for (size_t n : {full.find(",\"b\""), full.find("},\"merges") + 1, full.size() - 5, full.size() - 1}) {
+            std::ofstream(path) << full.substr(0, n);
+            CHECK(!probe.load(path), "accepted tokenizer cut after %zu bytes", n);
+        }
+        ::unlink(path);
+    }
     load_tokenizer();
     reply("ok");
     auto prompt = [](const std::string& body, const char* path = "/v1/chat/completions") {
