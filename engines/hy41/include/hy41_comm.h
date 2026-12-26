@@ -80,7 +80,7 @@ public:
     bool is_roce_tp4() const noexcept { return world_size_ == 4; }
     bool ring_active() const noexcept { return ring_active_; }
     bool ring_bulk_ok() const noexcept;
-    void expect_close();
+    void expect_close();   // a normal shutdown has begun: a peer closing is no longer a fault
 
     // Control plane
     bool tcp_barrier();

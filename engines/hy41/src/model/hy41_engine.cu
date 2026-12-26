@@ -434,6 +434,7 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
             }
         }
         ws_->all_eng_ram = every_slot_ram && (ws_->eng_owner[0] != -2);
+        engram_.set_owners(ws_->eng_owner);
         if (cfg_.rank == 0) {
             std::fprintf(stderr, "[hy41_engine] Engram owners (L1,L11,L21,L31) = [%d, %d, %d, %d] | AllRAM=%s (1-Graph=%s)\n",
                          ws_->eng_owner[0], ws_->eng_owner[1], ws_->eng_owner[2], ws_->eng_owner[3],
@@ -2694,8 +2695,7 @@ int Hy41Engine::run_worker_loop() {
     std::vector<int32_t> dummy_draft;
     for (;;) {
         uint32_t op = 0;
-        if (!comm_.recv_op(&op)) return 0;
-        if (op == kOpShutdown) return 0;
+        if (!comm_.recv_op(&op) || op == kOpShutdown) { comm_.expect_close(); return 0; }
         if (op == kOpReset) {
             reset_sequence();
         } else if (op == kOpTruncate) {
@@ -2743,6 +2743,7 @@ int Hy41Engine::run_worker_loop() {
 
 void Hy41Engine::stop_workers() {
     if (cfg_.world_size > 1 && cfg_.rank == 0) {
+        comm_.expect_close();
         comm_.send_step(kOpShutdown);
     }
 }

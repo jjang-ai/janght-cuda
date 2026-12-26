@@ -80,6 +80,10 @@ public:
               std::string* err = nullptr);
     void destroy();
 
+    // Owners agreed by all ranks (-1 = every rank reads locally, -2 = nobody has the table).
+    // Without table 0 the engine runs without Engram, so active() turns false on every rank.
+    void set_owners(const int (&owner)[kNumEngramLayers]);
+
     bool active() const noexcept { return active_; }
     EngramTail initial_tail() const noexcept { return EngramTail{{pad_compressed_, pad_compressed_}}; }
 
@@ -109,6 +113,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool    active_ = false;
+    int     rank_   = 0;
     int64_t pad_compressed_ = 0;
     int     owner_rank_[kNumEngramLayers] = {0, 0, 0, 0};
     bool    local_has_[kNumEngramLayers]  = {false, false, false, false};

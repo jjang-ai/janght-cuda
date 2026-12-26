@@ -29,9 +29,11 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -902,6 +904,47 @@ struct DirectComm::Impl {
     int tcp_fd = -1;
     int tp4_fds[kMaxWorld] = {-1, -1, -1, -1};
     uint32_t seq = 1;
+
+    // Watches the control connections: the ring waits and the GPU kernels behind them never give up on their own,
+    // so when a peer engine has been gone for 2 s, stop. Keepalive covers a host that vanished without closing (~13 s).
+    // HY41_PEER_WATCH=0: off.
+    bool                    watch_stop = false;
+    std::mutex              watch_mu;
+    std::condition_variable watch_cv;
+    std::thread             watch_th;
+    void watch_peers(int rank) {
+        const char* e = std::getenv("HY41_PEER_WATCH");
+        if (e != nullptr && std::atoi(e) == 0) return;
+        std::vector<struct pollfd> pfs;
+        if (tcp_fd >= 0) pfs.push_back({tcp_fd, POLLRDHUP, 0});
+        for (int fd : tp4_fds) if (fd >= 0) pfs.push_back({fd, POLLRDHUP, 0});
+        const int one = 1, idle = 3, every = 2, tries = 5;
+        for (const auto& pf : pfs) {
+            ::setsockopt(pf.fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+            ::setsockopt(pf.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+            ::setsockopt(pf.fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+            ::setsockopt(pf.fd, IPPROTO_TCP, TCP_KEEPCNT, &tries, sizeof(tries));
+        }
+        watch_th = std::thread([this, rank, pfs]() mutable {
+            int gone = 0; // checks in a row with a peer gone
+            std::unique_lock<std::mutex> lk(watch_mu);
+            while (!watch_cv.wait_for(lk, std::chrono::milliseconds(250), [this] { return watch_stop; })) {
+                bool any = false;
+                if (::poll(pfs.data(), pfs.size(), 0) > 0)
+                    for (const auto& pf : pfs) if (pf.revents & (POLLRDHUP | POLLHUP | POLLERR)) any = true;
+                gone = any ? gone + 1 : 0;
+                if (gone < 8) continue;
+                std::fprintf(stderr, "[hy41_comm] FATAL: rank %d: a peer engine is gone, stopping\n", rank);
+                std::fflush(stderr);
+                ::_exit(70);
+            }
+        });
+    }
+    void stop_watch() {
+        { std::lock_guard<std::mutex> lk(watch_mu); watch_stop = true; }
+        watch_cv.notify_all();
+        if (watch_th.joinable()) watch_th.join();
+    }
 #ifdef HY41_HAS_IBVERBS
     Rail    rails[kMaxRails];
     Tp4Rail cw_rails[kMaxRails];
@@ -1519,15 +1562,16 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
             }
         });
         ring_active_ = true;
-#else
-        if (err) *err = "TP=4 requires libibverbs (HY41_HAS_IBVERBS)";
-        destroy(); return false;
-#endif
+        impl_->watch_peers(rank_);
         std::printf("[hy41_comm] Rank %d/4 RoceTp4 Switchless 2-Hop Ring READY (CW=%d + CCW=%d = %d00Gbps, ring=%d, ctrl_rdma=%d, %zu MiB x %d)\n",
                     rank_, impl_->tp4_cw_n, impl_->tp4_ccw_n, (impl_->tp4_cw_n + impl_->tp4_ccw_n) * 2,
                     (int)ring_active_, (int)ctrl_rdma_, buf_bytes_ >> 20, kTp4Slots);
         std::fflush(stdout);
         return true;
+#else
+        if (err) *err = "TP=4 requires libibverbs (HY41_HAS_IBVERBS)";
+        destroy(); return false;
+#endif
     }
 
     // ------------------------------------------------------------------------
@@ -1665,16 +1709,18 @@ bool DirectComm::init(const CommConfig& cfg, std::string* err) {
         ring_active_ = true;
     }
 #endif
+    impl_->watch_peers(rank_);
     std::printf("[hy41_comm] Rank %d/2 RoCEv2 READY (%d rails, ring=%d, ctrl_rdma=%d, %zu MiB x %d)\n",
                 rank_, num_rails_, (int)ring_active_, (int)ctrl_rdma_, buf_bytes_ >> 20, kRoceSlots);
     std::fflush(stdout);
     return true;
 }
 
-void DirectComm::expect_close() {}
+void DirectComm::expect_close() { if (impl_) impl_->stop_watch(); }
 
 void DirectComm::destroy() {
     if (impl_) {
+        impl_->stop_watch();
 #ifdef HY41_HAS_IBVERBS
         impl_->proxy_stop.store(true, std::memory_order_release);
         if (impl_->proxy_th.joinable()) impl_->proxy_th.join();

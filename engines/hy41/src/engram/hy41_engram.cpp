@@ -661,6 +661,7 @@ bool EngramProvider::init(
 {
     destroy();
     impl_->stop.store(false);
+    rank_ = cfg.rank;
 
     if (lookup_table.size() < static_cast<size_t>(kEngramPadId + 1)) {
         if (err) *err = "Invalid Engram lookup_table size";
@@ -698,6 +699,15 @@ bool EngramProvider::init(
         std::string path = cfg.dir + "/engram_L" + std::to_string(kEngramLayerIds[s]) + ".bin";
         int bfd = ::open(path.c_str(), O_RDONLY);
         if (bfd >= 0) {
+            // A half-copied table would answer every read past its end with zeros
+            struct stat st{};
+            const uint64_t need = static_cast<uint64_t>(impl_->total_rows[s]) * kRowBytes;
+            if (::fstat(bfd, &st) != 0 || static_cast<uint64_t>(st.st_size) < need) {
+                if (err) *err = path + " is incomplete: " + std::to_string(st.st_size) + " of " + std::to_string(need) + " bytes";
+                ::close(bfd);
+                destroy();
+                return false;
+            }
             int dfd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
             impl_->buf_fd[s] = bfd;
             impl_->dio_fd[s] = dfd;
@@ -723,10 +733,10 @@ bool EngramProvider::init(
         }
     }
     if (opened == 0 && cfg.rank == 0) {
-        std::fprintf(stderr, "[hy41_engram] WARNING: no engram_L*.bin found in %s (Engram disabled)\n", cfg.dir.c_str());
-        active_ = false;
-        return true;
+        std::fprintf(stderr, "[hy41_engram] WARNING: no engram_L*.bin found in %s (%s)\n", cfg.dir.c_str(),
+                     cfg.world_size > 1 ? "using the tables of the other ranks, if any" : "Engram disabled");
     }
+    if (opened == 0 && cfg.world_size <= 1) return true;
 
     if (opened > 0) {
         // Auto-load locally owned Engram tables into UMA RAM whenever >= 22 GiB headroom remains!
@@ -804,6 +814,15 @@ bool EngramProvider::lookup_ram_direct(const EngramHashSpan& span, int slot, uin
     return true;
 }
 
+void EngramProvider::set_owners(const int (&owner)[kNumEngramLayers]) {
+    for (int s = 0; s < kNumEngramLayers; ++s) {
+        owner_rank_[s] = owner[s];
+        // Broadcast by another rank: never waited for here, so don't read it either
+        if (owner[s] >= 0 && owner[s] != rank_) local_has_[s] = false;
+    }
+    if (owner[0] == -2) active_ = false;
+}
+
 EngramHashSpan EngramProvider::hash_tokens(const int32_t* ids, int n, EngramTail prev_tail) const {
     EngramHashSpan span;
     span.n_tokens = n;
@@ -835,6 +854,10 @@ EngramHashSpan EngramProvider::hash_tokens(const int32_t* ids, int n, EngramTail
 
 uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
     if (!active_) return 0;
+    // Only tables on the SSD need a job: nobody waits for the ones in RAM, so nobody would free it
+    bool any_ssd = false;
+    for (int s = 0; s < kNumEngramLayers; ++s) any_ssd = any_ssd || (local_has_[s] && !ram_loaded_[s]);
+    if (!any_ssd) return 0;
     auto job = std::make_shared<PrefetchJob>();
     job->id = impl_->next_job_id.fetch_add(1);
     job->n_tokens = span.n_tokens;
@@ -845,12 +868,10 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
         impl_->active_jobs[job->id] = job;
     }
 
-    bool any_ssd = false;
     {
         std::lock_guard<std::mutex> lk(impl_->q_mu);
         for (int s = 0; s < kNumEngramLayers; ++s) {
             if (local_has_[s] && !ram_loaded_[s]) {
-                any_ssd = true;
                 const size_t n_rows = span.rows[s].size();
                 job->out[s].resize(n_rows * kEngramHeadDim);
                 // Shard large prefill spans across 4 parallel io_uring workers (4x NVMe IOPS!)
@@ -872,7 +893,7 @@ uint64_t EngramProvider::prefetch_async(const EngramHashSpan& span) {
             }
         }
     }
-    if (any_ssd) impl_->q_cv.notify_all();
+    impl_->q_cv.notify_all();
     return job->id;
 }
 
@@ -904,10 +925,10 @@ bool EngramProvider::wait_slot(uint64_t job_id, int slot, uint16_t* dst_bf16) {
     const auto& src = job->out[slot];
     std::memcpy(dst_bf16, src.data(), src.size() * 2);
 
-    // Erase job once all locally owned slots are consumed/ready (keep simple: erase when last local slot waited)
+    // Erase the job at the last local slot on the SSD (slots in RAM are read without a wait)
     bool is_last = true;
     for (int s = slot + 1; s < kNumEngramLayers; ++s)
-        if (local_has_[s]) { is_last = false; break; }
+        if (local_has_[s] && !ram_loaded_[s]) { is_last = false; break; }
     if (is_last) {
         std::lock_guard<std::mutex> lk(impl_->jobs_mu);
         impl_->active_jobs.erase(job_id);
