@@ -101,6 +101,16 @@ class RequestParams(FrontEndCase):
             with self.subTest(path=path, body="not an object"):
                 self.assertEqual(self.post(path, [body])[0], 400)
 
+    def test_completions_prompt_forms(self):
+        text = list(b"hi")
+        for prompt, ids in (("hi", text), (["hi"], text), ([5, 6, 7], [5, 6, 7]), ([[5, 6, 7]], [5, 6, 7])):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.post("/v1/completions", {"prompt": prompt})[0], 200)
+                self.assertEqual(self.payload["prompt_tokens"], ids)
+        for prompt in (["hi", "ho"], [[5, 6], [7]], [5, "ho"], []):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(self.post("/v1/completions", {"prompt": prompt})[0], 400)
+
     def test_values_still_reach_the_backend(self):
         self.assertEqual(self.post("/v1/chat/completions", {**CHAT, "top_p": 0.5, "top_k": 7, "max_tokens": 9})[0], 200)
         self.assertEqual([self.payload[k] for k in ("top_p", "top_k", "max_tokens")], [0.5, 7, 9])

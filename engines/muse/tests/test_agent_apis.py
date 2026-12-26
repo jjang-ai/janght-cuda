@@ -339,6 +339,28 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         self.assertEqual(st_del2, 404)
         self.assertEqual(json.loads(raw_del2)["error"]["code"], "response_not_found")
 
+    def test_responses_input_accepts_earlier_output_items(self):
+        self.TOKENS = chat_tokens("ok")
+        call = {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "weather", "arguments": '{"city":"Paris"}'}
+        st, _ = self.request(
+            "POST",
+            "/v1/responses",
+            {
+                "input": [
+                    {"role": "user", "content": [{"type": "input_text", "text": "Weather?"}]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "hm"}]},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "content": None},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Let me look."}]},
+                    call,
+                    {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "sunny"}]},
+                ]
+            },
+        )
+        self.assertEqual(st, 200)
+        msgs = RecordingByteTokenizer.last_messages
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "assistant", "tool"])
+        self.assertEqual([m["content"] for m in msgs], ["Weather?", "Let me look.", None, "sunny"])
+
     def test_streaming_responses_and_text_format_forwarding(self):
         schema = {
             "type": "object",
@@ -389,6 +411,57 @@ class TestStatefulResponsesApi(AgentApiTestCase):
         )
         self.assertEqual(st_c, 200)
         self.assertEqual(self.payload["response_format"], {"type": "json_object"})
+
+    def test_streaming_responses_sends_tool_calls_as_items(self):
+        def segment(to, body):
+            return [*f" to={to}".encode(), SPECIAL["<|message|>"], *body.encode(), SPECIAL["<|eom|>"], SPECIAL["<|start|>"], *b"assistant"]
+
+        def call(city):
+            return (
+                '<atem:function_calls><atem:invoke name="weather"><atem:parameter name="city">'
+                + city
+                + "</atem:parameter></atem:invoke></atem:function_calls>"
+            )
+
+        tool = {"type": "function", "name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+        think, say = segment("self", "hm"), segment("user", "Let me look.")
+        calls_only = segment("weather", call("Paris") + call("Rome"))
+        for before, types in (([], []), (think, ["reasoning"]), (say, ["message"]), (think + say, ["reasoning", "message"]),
+                              (say + think, ["message", "reasoning"]), (think + say + think, ["reasoning", "message"])):
+            self.TOKENS = before + calls_only
+            self.TOKENS.append(SPECIAL["<|eot|>"])
+            st, raw = self.request("POST", "/v1/responses", {"input": "Weather?", "stream": True, "tools": [tool]})
+            self.assertEqual(st, 200)
+            evs = self.sse_events(raw)
+            items = [d for t, d in evs if t == "response.output_item.done"]
+            self.assertEqual([d["item"]["type"] for d in sorted(items, key=lambda d: d["output_index"])], types + ["function_call"] * 2)
+            calls = [d["item"] for d in items if d["item"]["type"] == "function_call"]
+            self.assertEqual([(c["name"], json.loads(c["arguments"])) for c in calls], [("weather", {"city": "Paris"}), ("weather", {"city": "Rome"})])
+            for c in calls:
+                self.assertEqual("".join(d["delta"] for t, d in evs if t == "response.function_call_arguments.delta" and d["item_id"] == c["id"]), c["arguments"])
+            completed = [d["response"] for t, d in evs if t == "response.completed"][-1]
+            self.assertEqual([i for i in completed["output"] if i["type"] == "function_call"], calls)
+            # Every event names the place its item has in the finished response
+            places = {i["id"]: n for n, i in enumerate(completed["output"])}
+            seen = {(d.get("item_id") or d["item"]["id"], d["output_index"]) for _, d in evs if "output_index" in d}
+            self.assertEqual(seen, set(places.items()))
+
+
+class TestDefaultReasoningEffort(AgentApiTestCase):
+    def test_server_default_applies_to_every_api(self):
+        self.TOKENS = chat_tokens("ok")
+        self.front.muse_state.default_effort = "high"
+        msgs = [{"role": "user", "content": "hi"}]
+        for path, body, want in (
+            ("/v1/chat/completions", {"messages": msgs}, "high"),
+            ("/v1/responses", {"input": "hi"}, "high"),
+            ("/v1/messages", {"messages": msgs}, "high"),
+            ("/v1/messages", {"messages": msgs, "reasoning_effort": "low"}, "low"),
+            ("/v1/messages", {"messages": msgs, "thinking": {"type": "disabled"}}, "low"),
+        ):
+            with self.subTest(path=path, body=body):
+                self.assertEqual(self.request("POST", path, body)[0], 200)
+                self.assertEqual(RecordingByteTokenizer.last_kwargs["reasoning_effort"], want)
 
 
 class TestExactAnthropicStopSequence(AgentApiTestCase):
