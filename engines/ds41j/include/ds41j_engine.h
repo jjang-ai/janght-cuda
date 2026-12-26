@@ -127,6 +127,7 @@ private:
         uint64_t request_id = 0;
         uint64_t cache_salt_hash = 0;
         uint64_t last_used_tick = 0;
+        uint64_t admitted_tick = 0; // cache hits can advance last_used_tick while reading
         EngineReqParams params{};
         EngineSamplingExt samp_ext{};
         bool ignore_eos = false;
@@ -352,6 +353,7 @@ private:
     int  next_l1_len_        = 0;
     uint64_t tick_counter_ = 0;
     uint64_t startup_digest_ = 0;
+    uint64_t last_prefill_tick_ = 0;
     int next_decode_rr_ = 0;
     int answers_since_read_ = 0; // rank 0 only (PR #54, credit @Blackwellboy)
 
