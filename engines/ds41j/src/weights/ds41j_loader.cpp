@@ -977,6 +977,10 @@ bool LoadedRankWeights::load_from_pack(
             (void)cudaGetLastError();
             d_nvfp4_slab = nullptr;
             d_nvfp4_bytes = 0;
+            if (nvf4_tot > 0) {
+                std::printf("[ds41j_loader] Rank %d: no 4-bit copy for reading prompts, so reading is slower (needs %.2f GiB + 4 GiB spare, %.2f GiB free%s)\n",
+                            rank, nvf4_tot / 1073741824.0, vf_now / 1073741824.0, is_uma ? " without cached files" : "");
+            }
         }
     }
 
