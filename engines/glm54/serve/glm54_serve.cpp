@@ -2129,6 +2129,7 @@ static std::string build_responses_json(
     oss << ",\"previous_response_id\":";
     if (prev_id.empty()) oss << "null";
     else oss << "\"" << json_escape(prev_id) << "\"";
+    if (status == "incomplete") oss << R"(,"incomplete_details":{"reason":"max_output_tokens"})";
     oss << ",\"output\":[";
     bool first_item = true;
     if (!reasoning.empty()) {
@@ -2554,7 +2555,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         ",\"item\":" + function_call_item(rid, k, tcs[k].first, tcs[k].second) + "}\n\n";
                 }
                 done_evs +=
-                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + final_json + "}\n\n";
+                    "event: response." + status + "\ndata: {\"type\":\"response." + status + "\",\"response\":" + final_json + "}\n\n";
                 pacer.send_event(done_evs, true);
             }
         } else {

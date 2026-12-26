@@ -102,6 +102,22 @@ static std::string send_raw(const std::string& r, size_t step) {
 }
 int main() {
     load_tokenizer();
+    reply("abc");
+    for (bool stream : {false, true}) {
+        const std::string start = stream ? R"({"stream":true,)" : "{";
+        auto r = post("/v1/responses", start + R"("input":"go","max_output_tokens":2})");
+        CHECK(has(r, R"("status":"incomplete")") && has(r, R"("output_text":"ab")"), "expected a partial reply");
+        CHECK(has(r, R"("incomplete_details":{"reason":"max_output_tokens"})"), "missing output limit reason");
+        if (stream) {
+            CHECK(has(r, "event: response.incomplete\n") && has(r, R"("type":"response.incomplete")") &&
+                  !has(r, "response.completed"), "length cut announced as completed");
+        }
+        for (auto tail : {R"("input":"go","max_output_tokens":4})", R"("input":"go","stop":"b","max_output_tokens":2})"}) {
+            r = post("/v1/responses", start + tail);
+            CHECK(has(r, R"("status":"completed")") && !has(r, "max_output_tokens"), "normal stop called incomplete");
+            if (stream) CHECK(has(r, "event: response.completed\n"), "normal stop missing completion event");
+        }
+    }
     reply("ok");
     auto prompt = [](const std::string& body, const char* path = "/v1/chat/completions") {
         g_prompt.clear();
