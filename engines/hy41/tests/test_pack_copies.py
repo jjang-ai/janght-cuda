@@ -15,8 +15,6 @@ with tempfile.TemporaryDirectory() as t:
     m.mkdir()
     (m / "config.json").write_text(json.dumps({"engram_layer_head_vocab_sizes": {str(i): [101] * 16 for i in (2, 12, 22, 32)}}))
     weight_map = {"model.norm.weight": "a.safetensors"}
-    weight_map.update({f"model.layers.{i}.mlp.experts.{e}.{p}_proj.weight_packed": "a.safetensors"
-                       for i in range(1, 42) for e in range(512) for p in ("gate", "up", "down")})
     (m / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     h = json.dumps({"model.norm.weight": {"dtype": "BF16", "shape": [HIDDEN], "data_offsets": [0, HIDDEN * 2]}}).encode()
     (m / "a.safetensors").write_bytes(struct.pack("<Q", len(h)) + h + bytes(HIDDEN * 2))

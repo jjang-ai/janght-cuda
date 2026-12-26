@@ -676,6 +676,12 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[hy41_pack] Model: %s | TP=%d | DFly2.1=%s | threads=%d | skip_engram=%d\n",
                  model_dir.c_str(), tp, has_dfly2 ? "YES" : "NO", threads, skip_engram ? 1 : 0);
 
+    // A skipped external table may be the only tensor in its shard.
+    if (skip_engram) {
+        for (int layer : kEngramLayerIds)
+            weight_map.erase("model.layers." + std::to_string(layer) + ".engram_layer.multi_head_embedding.embedding.weight");
+    }
+
     // Group tensors by shard file
     std::unordered_map<std::string, std::vector<std::string>> shard_tensors;
     for (const auto& kv : weight_map) {
@@ -766,7 +772,13 @@ int main(int argc, char** argv) {
 
             for (const std::string& name : shard_tensors[sh]) {
                 auto it = hdr.find(name);
-                if (it == hdr.end()) continue;
+                if (it == hdr.end()) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    std::fprintf(stderr, "[hy41_pack] ERROR: missing indexed tensor %s in %s\n", name.c_str(), sh.c_str());
+                    failed.store(true);
+                    ::close(fd);
+                    return;
+                }
                 const SafetensorInfo& ti = it->second;
 
                 // Handle giant SSD-resident Engram tables via streaming copy!
