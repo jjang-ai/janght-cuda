@@ -171,6 +171,10 @@ static void scan_safetensors(const std::string& path, std::unordered_map<std::st
     if (::pread(fd, &hl, 8, 0) != 8 || hl == 0 || hl > (128ULL << 20)) die("Bad header len in %s", path.c_str());
     std::string hdr(static_cast<size_t>(hl), '\0');
     if (::pread(fd, hdr.data(), static_cast<size_t>(hl), 8) != static_cast<ssize_t>(hl)) die("Short header read %s", path.c_str());
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(8 + hl))
+        die("Cannot size safetensors %s", path.c_str());
+    const uint64_t payload = static_cast<uint64_t>(st.st_size) - 8 - hl;
     ::close(fd);
 
     JsonVal j = parse_json_str(hdr);
@@ -183,6 +187,9 @@ static void scan_safetensors(const std::string& path, std::unordered_map<std::st
         for (const auto& s : m.at("shape").arr) tm.shape.push_back(static_cast<uint64_t>(s.i64));
         uint64_t b0 = static_cast<uint64_t>(m.at("data_offsets").arr[0].i64);
         uint64_t b1 = static_cast<uint64_t>(m.at("data_offsets").arr[1].i64);
+        // Check all source extents before opening any existing rank for truncation.
+        if (b1 < b0 || b1 > payload)
+            die("Invalid or truncated tensor %s in %s", kv.first.c_str(), path.c_str());
         tm.abs_offset = 8ULL + hl + b0;
         tm.nbytes = b1 - b0;
         out[name_prefix + kv.first] = std::move(tm);
