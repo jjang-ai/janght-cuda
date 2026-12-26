@@ -434,7 +434,11 @@ bool Glm54Engine::init(const glm54_config_t& cfg, std::string* err) {
 
     if (comm_.is_distributed()) {
         comm_.loading_tp4(false);
-        comm_.tcp_barrier();
+        if (!comm_.tcp_barrier()) {
+            if (err) *err = "Startup barrier failed on rank " + std::to_string(cfg_.rank);
+            destroy();
+            return false;
+        }
     }
 
     // Initialize DFlash2 runtime AFTER tcp_barrier so all 4 ranks can cache kDf2MaskTokenId embedding in lockstep!
