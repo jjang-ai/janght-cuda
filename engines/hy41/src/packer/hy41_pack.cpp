@@ -661,6 +661,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // A reused output directory must not give new weights the previous tokenizer.
+    std::string tokenizer = read_whole_file(model_dir + "/tokenizer.json");
+    if (tokenizer.empty() && ::access((out_dir + "/tokenizer.json").c_str(), F_OK) == 0) {
+        std::fprintf(stderr, "[hy41_pack] ERROR: no source tokenizer.json to replace the one in %s. Use a fresh output directory or supply the tokenizer.\n", out_dir.c_str());
+        return 1;
+    }
+
     std::unordered_map<std::string, std::string> weight_map;
     if (!parse_weight_map(idx_str, weight_map)) {
         std::fprintf(stderr, "[hy41_pack] ERROR: failed parsing weight_map\n");
@@ -1112,7 +1119,7 @@ int main(int argc, char** argv) {
     // Copy tokenizer.json & config.json to out_dir for self-contained serving.
     for (const char* fname : {"tokenizer.json", "config.json", "chat_template.jinja", "tokenizer_config.json"}) {
         const std::string dst = out_dir + "/" + fname;
-        std::string src = read_whole_file(model_dir + "/" + fname);
+        std::string src = std::strcmp(fname, "tokenizer.json") == 0 ? std::move(tokenizer) : read_whole_file(model_dir + "/" + fname);
         if (src.empty()) {
             if (std::strcmp(fname, "tokenizer.json") == 0)
                 std::fprintf(stderr, "[hy41_pack] WARNING: no tokenizer.json in %s: hy41_serve will need --tokenizer\n", model_dir.c_str());

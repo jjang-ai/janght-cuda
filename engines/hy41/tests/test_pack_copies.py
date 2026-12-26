@@ -36,6 +36,21 @@ with tempfile.TemporaryDirectory() as t:
     out, r = pack("whole")
     assert r.returncode == 0 and (out / "tokenizer.json").read_text() == '{"model": {}}' and (out / "config.json").exists(), r.stderr
     print("ok   finished pack has its tokenizer")
+    # Repeat in the same folder after switching to a download with no vocabulary.
+    (m / "tokenizer.json").unlink()
+    rank = out / "rank0.hy41"
+    with rank.open("ab") as f:
+        f.write(b"previous pack")
+    before = rank.stat().st_size
+    again = [str(t / "hy41_pack"), "--model", str(m), "--out", str(out),
+             "--tp", "1", "--threads", "1", "--skip-engram"]
+    r = sp.run(again, capture_output=True, text=True)
+    assert r.returncode != 0 and "tokenizer.json" in r.stderr and "SUCCESS" not in r.stderr, "stale tokenizer accepted"
+    assert rank.stat().st_size == before
+    assert (out / "tokenizer.json").read_text() == '{"model": {}}'
+    (m / "tokenizer.json").write_text('{"model": {"vocab": {"x": 0}}}')
+    assert sp.run(again, capture_output=True).returncode == 0
+    assert (out / "tokenizer.json").read_bytes() == (m / "tokenizer.json").read_bytes()
     bad = []
     for name in ("tokenizer.json", "config.json"):
         out, r = pack("full-" + name, name)
