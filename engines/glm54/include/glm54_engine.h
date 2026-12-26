@@ -164,7 +164,8 @@ private:
     int32_t sample_from_logits(
         const float* logits_full,
         const glm54_sample_params_t& params,
-        const std::vector<int32_t>& history,
+        const std::vector<int32_t>& history,   // the prompt, then the reply so far
+        size_t prompt_len,
         uint64_t& rng_state);
 
     glm54_config_t     cfg_{};

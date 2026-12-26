@@ -1239,6 +1239,7 @@ struct ParsedReq {
     bool enable_thinking = true;
     ResponseFormatSpec response_format{};
     glm54_sample_params_t sp{};
+    std::string bad_setting; // why the request is refused; empty = fine
 };
 
 static glm54_sample_params_t default_sample_params() {
@@ -1280,6 +1281,17 @@ static std::string openai_calls_text(const std::string& raw) {
     return out;
 }
 
+// A JSON number within [lo, hi], compared before it is rounded to float. False for anything else, a number in quotes included.
+static bool read_num_in(const std::string& s, size_t i, double lo, double hi, float& out) {
+    const size_t end = std::min(s.find_first_not_of("0123456789+-.eE", i), s.size());
+    if (i >= end || (s[i] != '-' && (s[i] < '0' || s[i] > '9'))) return false;
+    char* stop = nullptr;
+    const double v = std::strtod(s.c_str() + i, &stop);
+    if (stop != s.c_str() + end || (v != 0.0 && !(v >= lo && v <= hi))) return false; // 0 = off
+    out = static_cast<float>(v);
+    return true;
+}
+
 static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
     r.sp = default_sample_params();
@@ -1306,7 +1318,9 @@ static ParsedReq parse_openai_req(const std::string& body) {
         else if (k == "temperature")     { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_p")           { r.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_k")           { r.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
-        else if (k == "repetition_penalty") { r.sp.repetition_penalty = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "repetition_penalty") { if (!read_num_in(body, i, 0.01, 100, r.sp.repetition_penalty)) r.bad_setting = "repetition_penalty must be a number from 0.01 to 100, or 0 for off"; skip_jval(body, i); }
+        else if (k == "presence_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.presence_penalty)) r.bad_setting = "presence_penalty must be a number from -2 to 2"; skip_jval(body, i); }
+        else if (k == "frequency_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.frequency_penalty)) r.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "max_tokens" || k == "max_completion_tokens") {
             r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
             skip_jval(body, i);
@@ -1418,7 +1432,9 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         else if (k == "temperature")         { rr.base.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_p")               { rr.base.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_k")               { rr.base.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
-        else if (k == "repetition_penalty")  { rr.base.sp.repetition_penalty = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "repetition_penalty")  { if (!read_num_in(body, i, 0.01, 100, rr.base.sp.repetition_penalty)) rr.base.bad_setting = "repetition_penalty must be a number from 0.01 to 100, or 0 for off"; skip_jval(body, i); }
+        else if (k == "presence_penalty")  { if (!read_num_in(body, i, -2, 2, rr.base.sp.presence_penalty)) rr.base.bad_setting = "presence_penalty must be a number from -2 to 2"; skip_jval(body, i); }
+        else if (k == "frequency_penalty")  { if (!read_num_in(body, i, -2, 2, rr.base.sp.frequency_penalty)) rr.base.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "seed")                { rr.base.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
         else if (k == "max_output_tokens" || k == "max_tokens") {
             rr.base.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i));
@@ -1577,7 +1593,9 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
         else if (k == "temperature")    { r.sp.temperature = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_p")          { r.sp.top_p = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
         else if (k == "top_k")          { r.sp.top_k = std::atoi(body.c_str() + i); skip_jval(body, i); }
-        else if (k == "repetition_penalty") { r.sp.repetition_penalty = std::strtof(body.c_str() + i, nullptr); skip_jval(body, i); }
+        else if (k == "repetition_penalty") { if (!read_num_in(body, i, 0.01, 100, r.sp.repetition_penalty)) r.bad_setting = "repetition_penalty must be a number from 0.01 to 100, or 0 for off"; skip_jval(body, i); }
+        else if (k == "presence_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.presence_penalty)) r.bad_setting = "presence_penalty must be a number from -2 to 2"; skip_jval(body, i); }
+        else if (k == "frequency_penalty") { if (!read_num_in(body, i, -2, 2, r.sp.frequency_penalty)) r.bad_setting = "frequency_penalty must be a number from -2 to 2"; skip_jval(body, i); }
         else if (k == "seed")           { r.sp.seed = std::strtoull(body.c_str() + i, nullptr, 10); skip_jval(body, i); }
         else if (k == "max_tokens")     { r.sp.max_tokens = std::max(1, std::atoi(body.c_str() + i)); skip_jval(body, i); }
         else if (k == "stop_sequences" || k == "stop") { parse_stop_field(body, i, r.stop_sequences); }
@@ -2186,6 +2204,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/responses") {
         ParsedResponsesReq rr = parse_responses_req(body);
+        if (const std::string& bad = rr.base.bad_setting; !bad.empty()) {
+            send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
+            ::close(cfd);
+            return;
+        }
 
         std::shared_ptr<const json_fsm::CompiledSchema> schema;
         std::string schema_err;
@@ -2466,6 +2489,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     // ------------------------------------------------------------------------
     if (method == "POST" && path == "/v1/messages") {
         ParsedReq pr = parse_anthropic_req(body);
+        if (const std::string& bad = pr.bad_setting; !bad.empty()) {
+            send_json(cfd, 400, "Bad Request", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
+            ::close(cfd);
+            return;
+        }
         std::string full_prompt = format_glm54_chat(pr);
         std::vector<int32_t> prompt_ids = tok.encode(full_prompt);
         if (prompt_ids.empty()) {
@@ -2743,6 +2771,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
     if (method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions")) {
         bool is_chat = (path == "/v1/chat/completions");
         ParsedReq pr = parse_openai_req(body);
+        if (const std::string& bad = pr.bad_setting; !bad.empty()) {
+            send_json(cfd, 400, "Bad Request", "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + bad + "\"}}");
+            ::close(cfd);
+            return;
+        }
 
         std::shared_ptr<const json_fsm::CompiledSchema> schema;
         if (is_chat) {

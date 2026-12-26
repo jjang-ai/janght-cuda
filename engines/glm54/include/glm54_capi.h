@@ -44,6 +44,8 @@ typedef struct glm54_sample_params_t {
     uint8_t  ignore_eos;
     uint8_t  bypass_cache;
     uint8_t  pad[2];
+    float    presence_penalty;      // 0.0 = disabled; subtracted once from every token already in the reply
+    float    frequency_penalty;     // 0.0 = disabled; subtracted once per time the token is in the reply
 } glm54_sample_params_t;
 
 typedef struct glm54_gen_stats_t {

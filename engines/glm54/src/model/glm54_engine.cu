@@ -1492,6 +1492,7 @@ int32_t Glm54Engine::sample_from_logits(
     const float* logits,
     const glm54_sample_params_t& params,
     const std::vector<int32_t>& history,
+    size_t prompt_len,
     uint64_t& rng_state)
 {
     std::vector<float> buf(logits, logits + kVocabSize);
@@ -1502,6 +1503,16 @@ int32_t Glm54Engine::sample_from_logits(
                 seen[t] = true;
                 buf[t] = (buf[t] > 0.0f) ? (buf[t] / params.repetition_penalty) : (buf[t] * params.repetition_penalty);
             }
+        }
+    }
+    if (params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f) {
+        std::vector<int32_t> times(kVocabSize, 0); // in the reply only
+        for (size_t i = prompt_len; i < history.size(); ++i) {
+            const int32_t t = history[i];
+            if (t >= 0 && t < kVocabSize) ++times[t];
+        }
+        for (int32_t t = 0; t < kVocabSize; ++t) {
+            if (times[t] > 0) buf[t] -= params.presence_penalty + params.frequency_penalty * static_cast<float>(times[t]);
         }
     }
     if (params.temperature <= 0.0f) {
@@ -1871,7 +1882,8 @@ int Glm54Engine::generate(
         }
     }
 
-    const bool need_full_logits = (params.temperature > 0.0f || params.repetition_penalty != 1.0f);
+    const bool need_full_logits = (params.temperature > 0.0f || params.repetition_penalty != 1.0f ||
+                                   params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f);
     std::vector<float> full_logits;
     if (need_full_logits) full_logits.resize(kVocabSize);
     uint64_t rng = params.seed ? params.seed : 42ULL;
@@ -1895,7 +1907,7 @@ int Glm54Engine::generate(
         cudaMemcpyAsync(d_mtp_prev_h_, prefix_.last_raw_h.data(), kHiddenSize * 2, cudaMemcpyHostToDevice, stream_);
         int32_t g = 0;
         lm_head_and_select(d_final_h_, 1, &g, need_full_logits ? full_logits.data() : nullptr);
-        next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, rng) : g;
+        next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, prompt_len, rng) : g;
     } else {
         if (w_.tp.world_size > 1) {
             comm_.send_step(kOpResetKv);
@@ -1985,7 +1997,7 @@ int Glm54Engine::generate(
             }
             if (is_last) {
                 int32_t g = (mc <= 64) ? g_arr[mc - 1] : last_g;
-                next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, rng) : g;
+                next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, prompt_len, rng) : g;
             }
             p += mc;
         }
@@ -2420,7 +2432,7 @@ int Glm54Engine::generate(
             int32_t g = 0;
             bcast_step_run(kOpDecodeStep, &next_tok, &pos, 1, pos + 1,
                            true, need_full_logits, &g, need_full_logits ? full_logits.data() : nullptr);
-            next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, rng) : g;
+            next_tok = need_full_logits ? sample_from_logits(full_logits.data(), params, history, prompt_len, rng) : g;
             if (emit(next_tok)) break;
         } else {
             // Built-in MTP Layer 78 EAGLE-Style Multi-Step Speculative Decoding (0-ULP Exact Target Verify!)
@@ -2602,7 +2614,7 @@ int Glm54Engine::generate_constrained(
                 }
             }
         }
-        out_tok = sample_from_logits(logits.data(), params, history, rng);
+        out_tok = sample_from_logits(logits.data(), params, history, prompt_len, rng);
         return 0;
     };
 

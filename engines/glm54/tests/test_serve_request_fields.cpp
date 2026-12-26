@@ -138,6 +138,18 @@ int main() {
         CHECK(has(p, "<|user|>go<|assistant|>Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call><|observation|>"
                      "<tool_response>AAA</tool_response>"), "stored history (stream %s) was: %s", stream, p.c_str());
     }
+
+    for (const char* path : {"/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"}) {
+        const std::string text = R"("messages":[{"role":"user","content":"x"}],"prompt":"x","input":"x")";
+        post(path, "{\"repetition_penalty\":1.25,\"presence_penalty\":0.5,\"frequency_penalty\":-2," + text + "}");
+        CHECK(g_sp.repetition_penalty == 1.25f && g_sp.presence_penalty == 0.5f && g_sp.frequency_penalty == -2.0f, "%s lost a penalty", path);
+        post(path, "{\"presence_penalty\":null," + text + "}");
+        CHECK(g_sp.repetition_penalty == 1.0f && g_sp.presence_penalty == 0.0f && g_sp.frequency_penalty == 0.0f, "%s: penalties are not off by default", path);
+        CHECK(has(post(path, "{\"repetition_penalty\":0," + text + "}"), "200 OK") && g_sp.repetition_penalty == 0.0f, "%s: 0 is no longer passed on", path);
+        for (const char* bad : {"\"presence_penalty\":2.5", "\"presence_penalty\":2.00000001", "\"presence_penalty\":true", "\"frequency_penalty\":-3",
+                                "\"repetition_penalty\":\"1.3\"", "\"repetition_penalty\":-1", "\"repetition_penalty\":0.005", "\"repetition_penalty\":1e-40", "\"repetition_penalty\":101"})
+            CHECK(has(post(path, std::string("{") + bad + "," + text + "}"), "400 Bad Request"), "%s took %s", path, bad);
+    }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
