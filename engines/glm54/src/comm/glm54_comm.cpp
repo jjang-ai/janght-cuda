@@ -491,6 +491,28 @@ static bool recv_exact(int fd, void* buf, size_t n, Tp4Guard* guard = nullptr) {
     return true;
 }
 
+// The first word on a new connection. The startup port is open to the network, so whatever else connects there
+// (a port scan, a health check) is closed and the wait goes on. A worker sends its word at once.
+static constexpr uint32_t kHelloMagic = 0x44533431u;
+static constexpr int kHelloSeconds = 5;
+
+static bool recv_hello(int fd, uint32_t* word) {
+    const auto limit = [fd](int seconds) {
+        const timeval tv{seconds, 0};
+        return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+    };
+    return limit(kHelloSeconds) && recv_exact(fd, word, sizeof(*word)) && limit(0);
+}
+
+static void ignore_connection(int fd) {
+    struct sockaddr_in from{};
+    socklen_t len = sizeof(from);
+    char ip[INET_ADDRSTRLEN] = "?";
+    if (::getpeername(fd, reinterpret_cast<struct sockaddr*>(&from), &len) == 0) ::inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+    std::fprintf(stderr, "[glm54_comm] startup: ignored a connection from %s (a stranger, or a worker of another build), still waiting\n", ip);
+    ::close(fd);
+}
+
 static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port, std::string* err) {
     int sock = -1;
     if (rank == 0) {
@@ -512,7 +534,13 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
             ::close(lfd);
             return -1;
         }
-        sock = ::accept(lfd, nullptr, nullptr);
+        while (true) {
+            sock = ::accept(lfd, nullptr, nullptr);
+            if (sock < 0 && errno == EINTR) continue;
+            uint32_t hello = 0;
+            if (sock < 0 || (recv_hello(sock, &hello) && hello == kHelloMagic && send_exact(sock, &kHelloMagic, sizeof(kHelloMagic)))) break;
+            ignore_connection(sock);
+        }
         ::close(lfd);
         if (sock < 0) { if (err) *err = "accept() failed"; return -1; }
     } else {
@@ -538,6 +566,12 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
             if (err) *err = "connect() to " + peer_ip + ":" + std::to_string(port) + " timed out";
             return -1;
         }
+        uint32_t ack = 0;
+        if (!send_exact(sock, &kHelloMagic, sizeof(kHelloMagic)) || !recv_exact(sock, &ack, sizeof(ack)) || ack != kHelloMagic) {
+            if (err) *err = "rank 0 at " + peer_ip + ":" + std::to_string(port) + " didn't answer the handshake";
+            ::close(sock);
+            return -1;
+        }
     }
     int one = 1;
     ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -547,7 +581,6 @@ static int tcp_bootstrap_connect(int rank, const std::string& peer_ip, int port,
 static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
                               int out_fds[kMaxWorld], Tp4Guard& guard, std::string* err) {
     for (int i = 0; i < kMaxWorld; ++i) out_fds[i] = -1;
-    constexpr uint32_t kHelloMagic = 0x44533431u;
     if (rank == 0) {
         int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (lfd < 0) { if (err) *err = "tp4 socket() failed"; return false; }
@@ -579,10 +612,13 @@ static bool tcp_bootstrap_tp4(int rank, const std::string& r0_ip, int port,
             }
             ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             uint32_t peer_rank = 0;
-            if (!recv_exact(cfd, &peer_rank, sizeof(peer_rank)) ||
-                peer_rank < 1u || peer_rank > 3u || out_fds[peer_rank] >= 0) {
+            if (!recv_hello(cfd, &peer_rank) || peer_rank < 1u || peer_rank > 3u) {
+                ignore_connection(cfd);
+                continue;
+            }
+            if (out_fds[peer_rank] >= 0) {
                 ::close(cfd);
-                if (err) *err = "tp4 invalid/duplicate worker rank handshake";
+                if (err) *err = "tp4 duplicate worker rank " + std::to_string(peer_rank);
                 ::close(lfd);
                 for (int i = 0; i < kMaxWorld; ++i) if (out_fds[i] >= 0) { ::close(out_fds[i]); out_fds[i] = -1; }
                 return false;
