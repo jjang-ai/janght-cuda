@@ -1252,6 +1252,34 @@ static glm54_sample_params_t default_sample_params() {
     return sp;
 }
 
+// A tool call from the history, written the way format_glm54_chat asks the model to write one. `args` is a JSON object.
+static std::string tool_call_text(const std::string& name, const std::string& args) {
+    using V = json_fsm::detail::JsonValue;
+    std::string out = "<tool_call>" + name;
+    V a;
+    if (!json_fsm::detail::JsonParser(args).parse(a)) out += args;
+    for (const auto& kv : a.obj) {
+        out += "<arg_key>" + kv.first + "</arg_key><arg_value>" +
+               (kv.second.kind == V::kString ? kv.second.sval : kv.second.to_canonical_json()) + "</arg_value>";
+    }
+    return out + "</tool_call>";
+}
+
+// The "tool_calls" list of an OpenAI assistant message.
+static std::string openai_calls_text(const std::string& raw) {
+    using V = json_fsm::detail::JsonValue;
+    std::string out;
+    V list;
+    if (!json_fsm::detail::JsonParser(raw).parse(list)) return out;
+    for (const V& tc : list.arr) {
+        const V* fn = tc.find("function");
+        const V* name = fn ? fn->find("name") : nullptr;
+        const V* args = fn ? fn->find("arguments") : nullptr;
+        if (name) out += tool_call_text(name->sval, !args ? "{}" : args->kind == V::kString ? args->sval : args->to_canonical_json());
+    }
+    return out;
+}
+
 static ParsedReq parse_openai_req(const std::string& body) {
     ParsedReq r{};
     r.sp = default_sample_params();
@@ -1297,6 +1325,7 @@ static ParsedReq parse_openai_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; } // a stray '}' must not loop
                 ++i;
                 ChatMsg cm{};
+                std::string calls;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1308,8 +1337,14 @@ static ParsedReq parse_openai_req(const std::string& body) {
                     skip_ws(body, i);
                     if (mk == "role") parse_jstr(body, i, cm.role);
                     else if (mk == "content") parse_text(body, i, cm.content);
-                    else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
+                    else {
+                        const size_t at = i;
+                        skip_jval(body, i);
+                        if (mk == "tool_calls") calls = openai_calls_text(body.substr(at, i - at));
+                        if (i == at) ++i;
+                    }
                 }
+                cm.content += calls;
                 r.messages.push_back(std::move(cm));
             }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
@@ -1462,7 +1497,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     ++i;
                     ChatMsg cm{};
                     std::string item_type;
-                    std::string fn_output;
+                    std::string fn_output, fn_name, fn_args;
                     while (i < body.size()) {
                         skip_ws(body, i);
                         if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1476,11 +1511,16 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         else if (mk == "role") parse_jstr(body, i, cm.role);
                         else if (mk == "content") parse_text(body, i, cm.content);
                         else if (mk == "output") parse_text(body, i, fn_output);
+                        else if (mk == "name") parse_jstr(body, i, fn_name);
+                        else if (mk == "arguments") parse_jstr(body, i, fn_args);
                         else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
                     }
                     if (item_type == "function_call_output") {
                         rr.base.messages.push_back({"tool", std::move(fn_output)});
-                    } else {
+                    } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
+                        if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
+                        rr.base.messages.back().content += tool_call_text(fn_name, fn_args);
+                    } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
                         rr.base.messages.push_back(std::move(cm));
                     }
@@ -1556,6 +1596,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                 if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
                 ++i;
                 ChatMsg cm{};
+                bool has_results = false;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1580,7 +1621,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                 if (body[p] == ',') { ++p; continue; }
                                 if (body[p] != '{') { const size_t at = p; skip_jval(body, p); if (p == at) ++p; continue; }
                                 ++p;
-                                std::string btype, btext, bcontent;
+                                std::string btype, btext, bcontent, bname, binput;
                                 while (p < i) {
                                     skip_ws(body, p);
                                     if (p >= i || body[p] == '}') { if (p < i) ++p; break; }
@@ -1593,11 +1634,19 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                                     if (bk == "type") parse_jstr(body, p, btype);
                                     else if (bk == "text") parse_jstr(body, p, btext);
                                     else if (bk == "content") parse_text(body, p, bcontent);
-                                    else { const size_t at = p; skip_jval(body, p); if (p == at) ++p; }
+                                    else if (bk == "name") parse_jstr(body, p, bname);
+                                    else {
+                                        const size_t at = p;
+                                        skip_jval(body, p);
+                                        if (bk == "input") binput = body.substr(at, p - at);
+                                        if (p == at) ++p;
+                                    }
                                 }
                                 if (btype == "tool_result") {
-                                    cm.role = "tool";
-                                    cm.content += bcontent;
+                                    r.messages.push_back({"tool", std::move(bcontent)}); // one message a result; text beside them stays the user's
+                                    has_results = true;
+                                } else if (btype == "tool_use") {
+                                    cm.content += tool_call_text(bname, binput);
                                 } else if (!btext.empty()) {
                                     cm.content += btext;
                                 }
@@ -1612,7 +1661,7 @@ static ParsedReq parse_anthropic_req(const std::string& body) {
                     }
                 }
                 if (cm.role.empty()) cm.role = "user";
-                r.messages.push_back(std::move(cm));
+                if (!has_results || !cm.content.empty()) r.messages.push_back(std::move(cm));
             }
         } else if (k == "tools" && i < body.size() && body[i] == '[') {
             ++i;
@@ -1664,9 +1713,82 @@ static std::string format_glm54_chat(const ParsedReq& req) {
     return out;
 }
 
+// What a "#/..." reference points at, or nullptr.
+static const json_fsm::detail::JsonValue* schema_at(const json_fsm::detail::JsonValue& root, const std::string& ref) {
+    if (ref.empty() || ref[0] != '#') return nullptr;
+    const json_fsm::detail::JsonValue* at = &root;
+    for (size_t p = 1; at && p < ref.size();) {
+        const size_t e = std::min(ref.find('/', p + 1), ref.size());
+        at = at->find(ref.substr(p + 1, e - p - 1).c_str());
+        p = e;
+    }
+    return at;
+}
+
+// JSON types a parameter's schema allows, also through $ref, enum, const and anyOf / oneOf / allOf. "any" where it says
+// nothing about the type; "string" where the reference can't be followed, so that the argument stays as written.
+static void schema_types(const json_fsm::detail::JsonValue& s, const json_fsm::detail::JsonValue& root,
+                         std::vector<std::string>& out, int depth = 0) {
+    using V = json_fsm::detail::JsonValue;
+    const size_t before = out.size();
+    if (const V* ref = s.find("$ref")) {
+        const V* target = depth < 16 ? schema_at(root, ref->sval) : nullptr;
+        if (target) schema_types(*target, root, out, depth + 1);
+        else out.push_back("string");
+        return;
+    }
+    if (const V* t = s.find("type")) {
+        if (t->kind == V::kString) out.push_back(t->sval);
+        for (const V& x : t->arr) out.push_back(x.sval);
+        return;
+    }
+    auto add_value = [&](const V& v) {
+        static const char* const names[] = {"null", "boolean", "number", "string", "array", "object"}; // as V::Kind
+        out.push_back(names[v.kind]);
+    };
+    if (const V* c = s.find("const")) add_value(*c);
+    if (const V* en = s.find("enum")) for (const V& x : en->arr) add_value(x);
+    for (const char* kw : {"anyOf", "oneOf", "allOf"}) {
+        if (const V* alts = s.find(kw); alts && depth < 16) for (const V& x : alts->arr) schema_types(x, root, out, depth + 1);
+    }
+    if (out.size() == before) out.push_back("any");
+}
+
+// The model writes every argument as plain text. Give numbers, booleans, null, lists and objects their JSON type back
+// where the tool's schema asks for one; anything else stays a string.
+static std::string arg_json(const std::vector<std::string>& tools, const std::string& fname,
+                            const std::string& key, const std::string& val) {
+    using V = json_fsm::detail::JsonValue;
+    V parsed;
+    if (json_fsm::detail::JsonParser(val).parse(parsed) && parsed.kind != V::kString) {
+        for (const auto& tj : tools) {
+            V tool;
+            if (!json_fsm::detail::JsonParser(tj).parse(tool)) continue;
+            const V* name = tool.find("name");
+            if (!name || name->sval != fname) continue;
+            const V* schema = tool.find("parameters");
+            if (!schema) schema = tool.find("input_schema");
+            const V* props = schema ? schema->find("properties") : nullptr;
+            const V* param = props ? props->find(key.c_str()) : nullptr;
+            if (!param) break;
+            std::vector<std::string> types;
+            schema_types(*param, *schema, types);
+            auto allows = [&](const char* t) { return std::find(types.begin(), types.end(), t) != types.end(); };
+            const bool str = allows("string"), any = allows("any");
+            if ((parsed.kind == V::kNull && allows("null")) ||
+                (parsed.kind == V::kBool && !str && allows("boolean")) ||
+                (parsed.kind == V::kNumber && !str && (allows("integer") || allows("number"))) ||
+                (parsed.kind == V::kArray && !str && (any || allows("array"))) ||
+                (parsed.kind == V::kObject && !str && (any || allows("object")))) return val;
+            break;
+        }
+    }
+    return "\"" + json_escape(val) + "\"";
+}
+
 // Parse <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call> blocks from assistant content
 static void split_reasoning_and_tools(
-    const std::string& raw, bool started_in_think,
+    const std::string& raw, bool started_in_think, const std::vector<std::string>& tools,
     std::string& reasoning, std::string& content,
     std::vector<std::pair<std::string, std::string>>& tool_calls)
 {
@@ -1709,7 +1831,7 @@ static void split_reasoning_and_tools(
             std::string av = inner.substr(vb + 11, ve - (vb + 11));
             if (!first_arg) args += ",";
             first_arg = false;
-            args += "\"" + json_escape(ak) + "\":\"" + json_escape(av) + "\"";
+            args += "\"" + json_escape(ak) + "\":" + arg_json(tools, fname, ak, av);
             kp = inner.find("<arg_key>", ve + 12);
         }
         args += "}";
@@ -1723,6 +1845,38 @@ static std::string tool_call_fields(const std::string& cid, size_t k, const std:
     return "\"id\":\"call_" + cid.substr(cid.rfind('-') + 1) + "_" + std::to_string(k) +
            "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.first) +
            "\",\"arguments\":\"" + json_escape(tc.second) + "\"}}";
+}
+
+// The k-th tool call of response `rid` as an output item.
+static std::string function_call_item(const std::string& rid, size_t k, const std::string& name, const std::string& args) {
+    const std::string id = json_escape(rid) + "_" + std::to_string(k);
+    return "{\"id\":\"fc_" + id + "\",\"type\":\"function_call\",\"call_id\":\"call_" + id +
+           "\",\"name\":\"" + json_escape(name) + "\",\"arguments\":\"" + json_escape(args) + "\"}";
+}
+
+// Takes the text to show out of `held`: finished <tool_call> blocks are left out, what may still become one waits unless `last`.
+static std::string take_plain_text(std::string& held, bool last) {
+    static const std::string kOpen = "<tool_call>", kClose = "</tool_call>";
+    std::string out;
+    while (!held.empty()) {
+        size_t at = held.find(kOpen);
+        const bool open = at != std::string::npos;
+        if (!open) {
+            at = held.size();
+            for (size_t n = std::min(at, kOpen.size() - 1); n > 0 && !last; --n) {
+                if (held.compare(at - n, n, kOpen, 0, n) == 0) { at -= n; break; }
+            }
+        }
+        out += held.substr(0, at);
+        held.erase(0, at);
+        const size_t end = open ? held.find(kClose) : std::string::npos;
+        if (end == std::string::npos) {
+            if (last) { out += held; held.clear(); }
+            break;
+        }
+        held.erase(0, end + kClose.size());
+    }
+    return out;
 }
 
 static void send_json(int fd, int code, const char* status, const std::string& body) {
@@ -1769,7 +1923,7 @@ static NonStreamResult run_non_streaming(
     const std::vector<int32_t>& prompt_ids,
     const glm54_sample_params_t& sp,
     bool started_in_think,
-    bool parse_tools,
+    const std::vector<std::string>* tools, // null: do not look for tool calls
     const std::vector<std::string>& stop_sequences,
     json_fsm::JsonFsmSession* fsm_session,
     int client_fd)
@@ -1796,8 +1950,8 @@ static NonStreamResult run_non_streaming(
         res.ended_with_eos = (!sctx.out_ids.empty() && glm54::is_eos_token(sctx.out_ids.back()));
         std::string raw = tok.decode(sctx.out_ids, true);
         std::string text = take_utf8(raw, true);
-        if (parse_tools) {
-            split_reasoning_and_tools(text, started_in_think, res.reasoning, res.content, res.tool_calls);
+        if (tools) {
+            split_reasoning_and_tools(text, started_in_think, *tools, res.reasoning, res.content, res.tool_calls);
         } else {
             res.content = std::move(text);
         }
@@ -1864,9 +2018,9 @@ static NonStreamResult run_non_streaming(
     res.matched_stop = sctx.matcher.matched();
     res.ended_with_eos = sctx.ended_eos;
     res.reasoning = std::move(sctx.reasoning);
-    if (parse_tools) {
+    if (tools) {
         std::string dummy_r;
-        split_reasoning_and_tools(sctx.content_raw, false, dummy_r, res.content, res.tool_calls);
+        split_reasoning_and_tools(sctx.content_raw, false, *tools, dummy_r, res.content, res.tool_calls);
     } else {
         res.content = std::move(sctx.content_raw);
     }
@@ -1909,10 +2063,7 @@ static std::string build_responses_json(
         << "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
         << json_escape(content) << "\",\"annotations\":[]}]}";
     for (size_t k = 0; k < tool_calls.size(); ++k) {
-        oss << ",{\"id\":\"fc_" << json_escape(rid) << "_" << k
-            << "\",\"type\":\"function_call\",\"call_id\":\"call_" << json_escape(rid) << "_" << k
-            << "\",\"name\":\"" << json_escape(tool_calls[k].first)
-            << "\",\"arguments\":\"" << json_escape(tool_calls[k].second) << "\"}";
+        oss << "," << function_call_item(rid, k, tool_calls[k].first, tool_calls[k].second);
     }
     oss << "],\"output_text\":\"" << json_escape(content)
         << "\",\"usage\":{\"input_tokens\":" << st.prompt_tokens
@@ -2100,13 +2251,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 rid, created_at, eff_model, rr.instructions, rr.previous_response_id,
                 "in_progress", "", "", {}, glm54_gen_stats_t{});
             std::string init_evs =
-                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n" +
-                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
-                "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
-                "\"role\":\"assistant\",\"content\":[]}}\n\n" +
-                "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
-                json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\","
-                "\"text\":\"\",\"annotations\":[]}}\n\n";
+                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n";
             if (!pacer.send_immediate(init_evs)) { ::close(cfd); return; }
 
             ActivePrefillGuard prefill_guard(g_active_prefills);
@@ -2122,8 +2267,32 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string think_buf;
                 std::string full_reasoning;
                 std::string full_content;
+                std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}};
+                bool opened = false;
+
+                // Place of the message in the finished response: behind the reasoning, if there was any.
+                std::string msg_index() const { return full_reasoning.empty() ? "0" : "1"; }
+                // The reasoning is over: report it as an item and open the message.
+                bool open_message() {
+                    if (opened) return true;
+                    opened = true;
+                    std::string ev;
+                    if (!full_reasoning.empty()) {
+                        const std::string item = "\"output_index\":0,\"item\":{\"id\":\"rs_" + json_escape(rid) + "\",\"type\":\"reasoning\",\"summary\":[";
+                        ev = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + item + "]}}\n\n"
+                             "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + item +
+                             "{\"type\":\"summary_text\",\"text\":\"" + json_escape(full_reasoning) + "\"}]}}\n\n";
+                    }
+                    ev += "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + msg_index() +
+                          ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
+                          "\"role\":\"assistant\",\"content\":[]}}\n\n" +
+                          "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
+                          json_escape(rid) + "\",\"output_index\":" + msg_index() + ",\"content_index\":0,\"part\":{\"type\":\"output_text\","
+                          "\"text\":\"\",\"annotations\":[]}}\n\n";
+                    return pacer->send_event(ev, false);
+                }
+            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2165,11 +2334,14 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 if (!ctx->in_think) {
                     std::string emit_c = ctx->stop_matcher.push(c_part, fin != 0);
+                    ctx->full_content += emit_c;
+                    ctx->held += emit_c;
+                    emit_c = take_plain_text(ctx->held, fin != 0 || ctx->stop_matcher.hit());
                     if (!emit_c.empty()) {
-                        ctx->full_content += emit_c;
+                        if (!ctx->open_message()) { ctx->client_gone = true; return 1; }
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(ctx->rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(ctx->rid) + "\",\"output_index\":" + ctx->msg_index() + ",\"content_index\":0,\"delta\":\"" +
                                          json_escape(emit_c) + "\"}\n\n";
                         if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                     }
@@ -2191,18 +2363,21 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (!sctx.client_gone) {
                 if (!sctx.stop_matcher.hit() && !sctx.in_think) {
                     std::string tail = sctx.stop_matcher.push("", true);
+                    sctx.full_content += tail;
+                    sctx.held += tail;
+                    tail = take_plain_text(sctx.held, true);
                     if (!tail.empty()) {
-                        sctx.full_content += tail;
+                        sctx.open_message();
                         std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
                                          "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                         json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"delta\":\"" +
                                          json_escape(tail) + "\"}\n\n";
                         pacer.send_event(ev, false);
                     }
                 }
                 std::string dummy_r, clean_content;
                 std::vector<std::pair<std::string, std::string>> tcs;
-                split_reasoning_and_tools(sctx.full_content, false, dummy_r, clean_content, tcs);
+                split_reasoning_and_tools(sctx.full_content, false, rr.base.tools_json, dummy_r, clean_content, tcs);
                 const bool cut_len = (!sctx.stop_matcher.hit() && !sctx.ended_eos &&
                                       static_cast<int>(st.generated_tokens) >= rr.base.sp.max_tokens);
                 const std::string status = cut_len ? "incomplete" : "completed";
@@ -2211,7 +2386,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     status, sctx.full_reasoning, clean_content, tcs, st);
 
                 if (rr.store) {
-                    clean_history.push_back({"assistant", clean_content});
+                    std::string said = clean_content;
+                    for (const auto& tc : tcs) said += tool_call_text(tc.first, tc.second);
+                    clean_history.push_back({"assistant", std::move(said)});
                     StoredResponse entry{};
                     entry.id = rid;
                     entry.response_json = final_json;
@@ -2221,21 +2398,37 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     default_response_store().put(std::move(entry));
                 }
 
+                sctx.open_message();
                 std::string done_evs =
                     "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
-                    json_escape(rid) + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" +
+                    json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"text\":\"" +
                     json_escape(clean_content) + "\"}\n\n" +
-                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,"
-                    "\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
+                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + sctx.msg_index() +
+                    ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
                     "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n" +
+                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n";
+                for (size_t k = 0; k < tcs.size(); ++k) {
+                    const std::string idx = "\"output_index\":" + std::to_string(k + (sctx.full_reasoning.empty() ? 1 : 2));
+                    const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx;
+                    const std::string args = json_escape(tcs[k].second);
+                    done_evs +=
+                        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, "") + "}\n\n" +
+                        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\"," +
+                        at + ",\"delta\":\"" + args + "\"}\n\n" +
+                        "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\"," +
+                        at + ",\"arguments\":\"" + args + "\"}\n\n" +
+                        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, tcs[k].second) + "}\n\n";
+                }
+                done_evs +=
                     "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + final_json + "}\n\n";
                 pacer.send_event(done_evs, true);
             }
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, rr.base.sp, rr.base.enable_thinking,
-                true, rr.base.stop_sequences, fsm_session.get(), cfd);
+                &rr.base.tools_json, rr.base.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2251,7 +2444,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 status, res.reasoning, res.content, res.tool_calls, res.stats);
 
             if (rr.store) {
-                clean_history.push_back({"assistant", res.content});
+                std::string said = res.content;
+                for (const auto& tc : res.tool_calls) said += tool_call_text(tc.first, tc.second);
+                clean_history.push_back({"assistant", std::move(said)});
                 StoredResponse entry{};
                 entry.id = rid;
                 entry.response_json = resp_json;
@@ -2304,6 +2499,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
+                const std::vector<std::string>* tools;
                 std::string mid;
                 bool in_think;
                 bool client_gone;
@@ -2318,7 +2514,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string think_buf;
                 std::string held;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, mid, pr.enable_thinking, false, false, false,
+            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, mid, pr.enable_thinking, false, false, false,
                    false, false, 0, 0, 0, {}, {}, {}, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
@@ -2406,7 +2602,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             break;
                         }
                         std::string dummy_r, dummy_c;
-                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, dummy_r, dummy_c, ready_tcs);
+                        split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, dummy_r, dummy_c, ready_tcs);
                         ctx->held.erase(0, end + kClose.size());
                     }
 
@@ -2496,7 +2692,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             }
         } else {
             NonStreamResult res = run_non_streaming(
-                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, true, pr.stop_sequences, nullptr, cfd);
+                eng, tok, prompt_ids, pr.sp, pr.enable_thinking, &pr.tools_json, pr.stop_sequences, nullptr, cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500,
                           res.rc == -2 ? "Bad Request" : "Internal Server Error",
@@ -2589,6 +2785,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
+                const std::vector<std::string>* tools;
                 std::string cid;
                 std::string model;
                 bool is_chat;
@@ -2598,7 +2795,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 std::string held; // answer text that may be, or is, an unfinished <tool_call> block
                 size_t n_tools;
                 StopSequenceMatcher stop_matcher;
-            } sctx{&pacer, &prefill_guard, &tok, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
+            } sctx{&pacer, &prefill_guard, &tok, &pr.tools_json, cid, model_name, is_chat, is_chat && pr.enable_thinking, false, {}, {}, 0, {}};
             sctx.stop_matcher.reset(pr.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -2655,7 +2852,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                             }
                             std::string reasoning, content;
                             std::vector<std::pair<std::string, std::string>> tcs;
-                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, reasoning, content, tcs);
+                            split_reasoning_and_tools(ctx->held.substr(0, end + kClose.size()), false, *ctx->tools, reasoning, content, tcs);
                             ctx->held.erase(0, end + kClose.size());
                             for (const auto& tc : tcs) {
                                 if (!calls.empty()) calls += ",";
@@ -2715,7 +2912,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         } else {
             NonStreamResult res = run_non_streaming(
                 eng, tok, prompt_ids, pr.sp, is_chat && pr.enable_thinking,
-                is_chat, pr.stop_sequences, fsm_session.get(), cfd);
+                is_chat ? &pr.tools_json : nullptr, pr.stop_sequences, fsm_session.get(), cfd);
             if (res.rc < 0) {
                 send_json(cfd, res.rc == -2 ? 400 : 500, res.rc == -2 ? "Bad Request" : "Internal Server Error",
                           engine_error_json(res.rc, prompt_ids.size(), pr.sp.max_tokens));

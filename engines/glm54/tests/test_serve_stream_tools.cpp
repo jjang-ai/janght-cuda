@@ -108,10 +108,87 @@ int main() {
     out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "content") == "x<tool_call>read<arg_key>", "unfinished call lost: %s", joined(out, "content").c_str());
 
+    // Arguments get the JSON type the tool's schema asks for; text stays text, also when it looks like a number.
+    const std::string props = R"({"type":"object","properties":{"n":{"type":"integer"},"all":{"type":"boolean"},
+        "opt":{"anyOf":[{"type":"number"},{"type":"null"}]},"list":{"type":"array","items":{"type":"string"}},
+        "ref":{"$ref":"#/$defs/P"},"text":{"$ref":"#/$defs/T"},"lost":{"$ref":"#/$defs/X"},"loop":{"$ref":"#/$defs/L"},
+        "word":{"enum":["{}","[1]"]},"pick":{"enum":[1,2]},"all1":{"allOf":[{"$ref":"#/$defs/P"}]},"free":{"description":"d"},"zip":{"type":"string"},"sn":{"type":["string","null"]},"bad":{"type":"integer"}},
+        "$defs":{"P":{"type":"object"},"T":{"type":"string"},"L":{"$ref":"#/$defs/L"}}})";
+    const char* kv[][2] = {{"n", "5"}, {"all", "true"}, {"opt", "null"}, {"list", "[\"a\", \"b\"]"}, {"ref", "{\"x\":1}"},
+                           {"text", "{\"a\":1}"}, {"lost", "[1]"}, {"loop", "[1]"}, {"word", "{}"}, {"pick", "2"}, {"all1", "{}"}, {"free", "[1]"},
+                           {"zip", "02139"}, {"zip", "7"}, {"sn", "null"}, {"bad", "05 x"}, {"unknown", "1"}};
+    std::string typed = "<tool_call>f";
+    for (const auto& a : kv) typed += std::string("<arg_key>") + a[0] + "</arg_key><arg_value>" + a[1] + "</arg_value>";
+    const std::string want = R"({"n":5,"all":true,"opt":null,"list":["a", "b"],"ref":{"x":1},"text":"{\"a\":1}","lost":"[1]","loop":"[1]","word":"{}","pick":2,"all1":{},"free":[1],"zip":"02139","zip":"7","sn":null,"bad":"05 x","unknown":"1"})";
+    const std::string oai = R"("tools":[{"type":"function","function":{"name":"g","parameters":{}}},{"type":"function","function":{"name":"f","parameters":)" + props + "}}],";
+    const std::string resp = R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":)" + props + "}]";
+    const std::string anth = R"("enable_thinking":true,"tools":[{"name":"f","input_schema":)" + props + "}],";
+    for (const char* s : {"", "\"stream\":true,", "\"stop\":\"ZZ\","}) {
+        reply("</think>" + typed + "</tool_call>");
+        out = post("/v1/chat/completions", "{" + (s + oai) + ask);
+        CHECK(joined(out, "arguments") == want, "chat %s arguments: %s", s, joined(out, "arguments").c_str());
+        out = post("/v1/messages", "{" + (s + anth) + ask);
+        CHECK(has(out, "\"input\":" + want) || joined(out, "partial_json") == want, "messages %s input: %s", s, out.c_str());
+        reply(typed + "</tool_call>");
+        out = post("/v1/responses", resp + (*s ? "," + std::string(s, std::strlen(s) - 1) : "") + "}");
+        CHECK(has(joined(out, "arguments"), want), "responses %s arguments: %s", s, joined(out, "arguments").c_str());
+    }
+
     reply("abcdef", false);
     for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);
         CHECK(has(out, "\"finish_reason\":\"length\"") && !has(out, "\"finish_reason\":\"stop\""), "cut reply is not marked as length");
+    }
+
+    // /v1/responses: calls are items of their own, never answer text.
+    auto deltas = [&](const char* type) {
+        std::string all, part;
+        const std::string ev = std::string("event: ") + type + "\n";
+        for (size_t p = 0; (p = out.find(ev, p)) != std::string::npos; ++p) {
+            size_t d = out.find("\"delta\":", p) + 8;
+            if (parse_jstr(out, d, part)) all += part;
+        }
+        return all;
+    };
+    for (const char* extra : {"", ",\"stop\":\"ZZ\""}) {
+        const std::string rs = std::string(R"({"stream":true,"input":"hi")") + extra + "}";
+        reply("Looking." + call + call);
+        out = post("/v1/responses", rs);
+        CHECK(deltas("response.output_text.delta") == "Looking.", "responses text%s: %s", extra, deltas("response.output_text.delta").c_str());
+        CHECK(deltas("response.function_call_arguments.delta") == args + args, "responses arguments%s: %s", extra, deltas("response.function_call_arguments.delta").c_str());
+        size_t items = 0;
+        for (size_t p = 0; (p = out.find("event: response.output_item.done\n", p)) != std::string::npos; ++p)
+            items += out.substr(p, out.find("\n\n", p) - p).find("\"type\":\"function_call\"") != std::string::npos;
+        CHECK(items == 2, "%zu function_call items%s", items, extra);
+        for (const char* text : {"if a < b: <tool> <tool_call", "x<tool_call>read<arg_key>"}) {
+            reply(text);
+            out = post("/v1/responses", rs);
+            CHECK(deltas("response.output_text.delta") == text, "responses text lost%s: %s", extra, deltas("response.output_text.delta").c_str());
+        }
+    }
+    // Every event names the place its item has in the finished response, with reasoning before the message or without.
+    for (const char* think : {"plan", ""}) {
+        reply(std::string(think) + "</think>Looking." + call + call);
+        out = post("/v1/responses", R"({"stream":true,"input":"hi","enable_thinking":true})");
+        const std::string end = out.substr(out.find("\"output\":[", out.find("event: response.completed\n")));
+        const size_t rid = out.find("\"id\":\"") + 6;
+        const std::string r = out.substr(rid, out.find('"', rid) - rid); // the response's id
+        size_t n = 0, at = 0;
+        for (const std::string& id : {"rs_" + r, "msg_" + r, "fc_" + r + "_0", "fc_" + r + "_1"}) {
+            const size_t p = end.find("\"id\":\"" + id + "\"");
+            if (id[0] == 'r' && !*think) { CHECK(p == std::string::npos, "reasoning item without reasoning"); continue; }
+            CHECK(p != std::string::npos && p >= at, "%s is missing or out of order", id.c_str());
+            at = p;
+            size_t events = 0;
+            for (size_t q = 0; (q = out.find("\"output_index\":", q)) != std::string::npos; ++q) {
+                const size_t b = out.rfind("\ndata: ", q), e = out.find("\n\n", q);
+                if (out.substr(b, e - b).find("id\":\"" + id + "\"") == std::string::npos) continue;
+                ++events;
+                CHECK(std::strtoul(out.c_str() + q + 15, nullptr, 10) == n, "%s: output_index is not %zu: %s", id.c_str(), n, out.substr(b, e - b).c_str());
+            }
+            CHECK(events >= 2, "%s: %zu events", id.c_str(), events);
+            ++n;
+        }
     }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;

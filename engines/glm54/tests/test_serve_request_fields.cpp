@@ -1,4 +1,4 @@
-// CPU check of glm54_serve: the request forms OpenAI clients send: content as a list of parts, null settings, the developer role.
+// CPU check of glm54_serve: the request forms OpenAI clients send: content as a list of parts, null settings, the developer role, tool calls in the history.
 // g++ -std=c++17 -O1 -Iengines/glm54/include engines/glm54/tests/test_serve_request_fields.cpp -o /tmp/t -lpthread && /tmp/t
 #define main glm54_serve_main
 #include "../serve/glm54_serve.cpp"
@@ -106,6 +106,38 @@ int main() {
 
     p = prompt(R"({"prompt":["Once"," upon"],"max_tokens":7})", "/v1/completions");
     CHECK(p == "Once upon" && g_sp.max_tokens == 7, "prompt list: '%s'", p.c_str());
+
+    // The model's own tool calls stay in the history, before their results.
+    const std::string turn = "<|assistant|>Looking.<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"</arg_value><arg_key>n</arg_key>"
+        "<arg_value>5</arg_value></tool_call><tool_call>ls</tool_call><|observation|><tool_response>AAA</tool_response>"
+        "<|observation|><tool_response>BBB</tool_response>";
+    p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[
+        {"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"a \\\"b\\\"\",\"n\":5}"}},
+        {"id":"c2","type":"function","function":{"name":"ls","arguments":"{}"}}],"content":"Looking."},
+        {"role":"tool","tool_call_id":"c1","content":"AAA"},{"role":"tool","tool_call_id":"c2","content":"BBB"}]})");
+    CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "chat history was: %s", p.c_str());
+    p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"text","text":"Looking."},
+        {"type":"tool_use","id":"c1","name":"read","input":{"path":"a \"b\"","n":5}},{"type":"tool_use","id":"c2","name":"ls","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"AAA"},
+        {"type":"tool_result","tool_use_id":"c2","content":[{"type":"text","text":"BBB"}]},{"type":"text","text":"NOW STOP"}]}]})", "/v1/messages");
+    CHECK(has(p, "<|user|>go" + turn + "<|user|>NOW STOP<|assistant|>"), "messages history was: %s", p.c_str());
+    p = prompt(R"({"input":[{"role":"user","content":"go"},{"type":"reasoning","summary":[]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking."}]},
+        {"type":"function_call","call_id":"c1","name":"read","arguments":"{\"path\":\"a \\\"b\\\"\",\"n\":5}"},
+        {"type":"function_call","call_id":"c2","name":"ls","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"AAA"},{"type":"function_call_output","call_id":"c2","output":"BBB"}]})", "/v1/responses");
+    CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "responses history was: %s", p.c_str());
+
+    // The same when the server keeps the conversation.
+    for (const char* stream : {"false", "true"}) {
+        reply("Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call>");
+        const std::string first = post("/v1/responses", std::string(R"({"input":"go","stream":)") + stream + "}");
+        const size_t at = first.find("\"id\":\"resp_") + 5;
+        p = prompt("{\"previous_response_id\":" + first.substr(at, first.find('"', at + 1) + 1 - at) +
+                   R"(,"input":[{"type":"function_call_output","call_id":"c","output":"AAA"}]})", "/v1/responses");
+        CHECK(has(p, "<|user|>go<|assistant|>Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call><|observation|>"
+                     "<tool_response>AAA</tool_response>"), "stored history (stream %s) was: %s", stream, p.c_str());
+    }
     std::printf(fails ? "%d failed\n" : "all passed\n", fails);
     return fails != 0;
 }
