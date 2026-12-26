@@ -841,10 +841,18 @@ struct Fp8PrefillState {
         }
         const size_t nx = static_cast<size_t>(M_pad) * K;
         if (nx > cap_x) {
+            const size_t new_cap = std::max(nx, static_cast<size_t>(2048) * 19968);
+            __nv_fp8_e4m3* grown = nullptr;
+            MUSE_CUDA_CHECK(cudaMalloc(&grown, new_cap));
+            // Keep a ready X: the fused sandwich/SwiGLU steps write it here only, so it cannot be quantized again from BF16.
+            if (d_x_fp8 && last_x_ptr) {
+                MUSE_CUDA_CHECK(cudaDeviceSynchronize());
+                MUSE_CUDA_CHECK(cudaMemcpy(grown, d_x_fp8, cap_x, cudaMemcpyDeviceToDevice));
+                MUSE_CUDA_CHECK(cudaDeviceSynchronize());
+            }
             if (d_x_fp8) cudaFree(d_x_fp8);
-            cap_x = std::max(nx, static_cast<size_t>(2048) * 19968);
-            MUSE_CUDA_CHECK(cudaMalloc(&d_x_fp8, cap_x));
-            last_x_ptr = nullptr;
+            d_x_fp8 = grown;
+            cap_x = new_cap;
         }
         if (static_cast<size_t>(M_pad) > cap_m) {
             if (d_sx) cudaFree(d_sx);
