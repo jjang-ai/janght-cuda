@@ -388,6 +388,8 @@ bool DFlash2Runtime::init(
         int v = std::atoi(env);
         if (v > 0) active_base_vocab_ = v;
     }
+    // Any other head scores its full shard, so the top-16 must read all of it too.
+    if (!kernels::lm_head_has_row_index(target_->lm_head)) active_base_vocab_ = target_->cfg.vocab_size;
 
     initialized_ = true;
     reset_active_vocab();

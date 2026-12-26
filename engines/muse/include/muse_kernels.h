@@ -154,8 +154,13 @@ void lm_head_forward_f32(
     const float*         d_sx  = nullptr,
     int                  q8_gs = 64);
 
+inline bool lm_head_has_row_index(const LinearWeight& w) {
+    return w.kind == QuantKind::Affine && w.group_size >= 64 && (w.K & 63) == 0;
+}
+
 // Dynamic Row-Indexed LM-Head projection for DFlash2 Active Draft Vocab (0 B weight copy!):
 // Computes `d_logits [M, num_rows]` ONLY for weight rows `d_row_ids[0..num_rows-1]`!
+// Only for a head with lm_head_has_row_index(); score any other one with lm_head_forward_f32.
 void lm_head_forward_indexed_f32(
     const LinearWeight&  w_head,
     const int32_t*       d_row_ids,  // [num_rows] local shard row indices in [0, w_head.N)

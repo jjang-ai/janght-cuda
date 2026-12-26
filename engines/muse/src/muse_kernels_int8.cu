@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 namespace muse::kernels {
 namespace {
@@ -2699,7 +2700,7 @@ void lm_head_forward_indexed_f32(
     const int8_t* d_xq, const float* d_dx, const float* d_sx, int q8_gs)
 {
     if (M <= 0 || num_rows <= 0) return;
-    if (w_head.kind == QuantKind::Affine && w_head.group_size >= 64 && ((w_head.K & 63) == 0)) {
+    if (lm_head_has_row_index(w_head)) {
         const int8_t* xq = d_xq;
         const float*  dx = d_dx;
         const float*  sx = d_sx;
@@ -2727,8 +2728,8 @@ void lm_head_forward_indexed_f32(
         }
         return;
     }
-    // Fallback for BF16/non-g64 heads: full contiguous forward
-    lm_head_forward_f32(w_head, d_x, d_logits, M, output_multiplier, logit_softcap, stream, d_xq, d_dx, d_sx, q8_gs);
+    std::fprintf(stderr, "[muse] lm_head has no row index\n"); // the caller has to score the full shard
+    std::abort();
 }
 
 void fused_qkva_forward(
