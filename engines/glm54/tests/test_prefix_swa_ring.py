@@ -131,6 +131,32 @@ int main() {
 '''
 BODY = r'''
 static void body(Glm54Engine& e) {
+    // These users of the same KV buffer do not save a prefix of their own.
+    const auto other = text(512, 77);
+    for (int mode = 0; mode < 4; ++mode) {
+        const auto a = text(512, 11 + mode);
+        auto follow = a;
+        follow.push_back(1234);
+        const auto expected = run(follow, 8, true);
+        const auto first = run(a, 8);
+        glm54_gen_stats_t stats{};
+        CHECK(run(a, 8, false, &stats) == first && stats.cached_tokens == a.size(), "ordinary replay");
+        if (mode == 0) {
+            run(other, 4, true);
+        } else if (mode == 1) {
+            glm54_sample_params_t sp{};
+            sp.bypass_cache = 1; sp.max_tokens = 1; sp.repetition_penalty = 1;
+            auto mask = [](int32_t, size_t, uint64_t*, void*) { return 0; };
+            CHECK(e.generate_constrained(other.data(), other.size(), sp, nullptr, nullptr, mask, nullptr, &stats) == 0, "constrained");
+        } else if (mode == 2) {
+            CHECK(e.bench_batch(1, other.data(), other.size(), 1, nullptr, nullptr, nullptr) == 0, "bench");
+        } else {
+            double loss = 0;
+            CHECK(e.eval_nll(other.data(), 2, &loss) == 0, "eval");
+        }
+        const auto replay = run(follow, 8, false, &stats);
+        CHECK(stats.cached_tokens == 0 && replay == expected && !g_stale, "mode %d cached %u, same tokens %d", mode, stats.cached_tokens, int(replay == expected));
+    }
     // Prefix reuse vs. the same prompt read from scratch, for a spread of lengths.
     std::vector<int32_t> doc = text(20000, 1);
     glm54_gen_stats_t st{};
@@ -160,7 +186,8 @@ static void body(Glm54Engine& e) {
 '''
 
 code = (HARNESS.replace("@SAMPLE@", func("int32_t Glm54Engine::sample_from_logits("))
-        .replace("@GENERATE@", func("int Glm54Engine::generate(")).replace("@BODY@", BODY))
+        .replace("@GENERATE@", "\n".join(func("int Glm54Engine::" + name + "(")
+        for name in ("generate", "generate_constrained", "bench_batch", "eval_nll"))).replace("@BODY@", BODY))
 with tempfile.TemporaryDirectory() as d:
     cpp, exe = Path(d, "t.cpp"), Path(d, "t")
     cpp.write_text(code)

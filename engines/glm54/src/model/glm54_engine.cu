@@ -1844,6 +1844,7 @@ int Glm54Engine::generate(
     // 1. Check exact prefix cache (including 100% prompt replay with exact SWA-128 snapshot restore!)
     int cached = 0;
     const bool use_cache = (cfg_.enable_prefix_cache != 0 && params.bypass_cache == 0);
+    if (!use_cache) prefix_.tokens.clear(); // The read replaces KV without saving a new prefix.
     bool exact_replay = false;
     // The last request wrote up to 63 rejected draft rows past cur_kv_len_: rows more than one ring back are gone.
     swa_lo_ = std::max(swa_lo_, cur_kv_len_ + 64 - kLoopSwaCap);
@@ -2606,6 +2607,7 @@ int Glm54Engine::generate_constrained(
 
     int cached = 0;
     const bool use_cache = (cfg_.enable_prefix_cache != 0 && params.bypass_cache == 0);
+    if (!use_cache) prefix_.tokens.clear(); // The read replaces KV without saving a new prefix.
     bool exact_replay = false;
     swa_lo_ = std::max(swa_lo_, cur_kv_len_ + 64 - kLoopSwaCap);
     if (use_cache && !prefix_.tokens.empty()) {
@@ -2780,6 +2782,7 @@ int Glm54Engine::bench_batch(
     int32_t* out_first_tokens)
 {
     if (!initialized_ || cfg_.rank != 0 || batch_size < 1 || batch_size > 16) return -1;
+    prefix_.tokens.clear(); // Benchmark rows replace the cached KV.
     // Prefill prompt once, then run lockstep B-token batched decode steps (simulating B concurrent streams!)
     auto bcast_run = [&](WorkerOp op, const int32_t* toks, const int32_t* poss,
                          int M, int tot_kv, bool do_logits, int32_t* greedy_out) {
@@ -2846,6 +2849,7 @@ int Glm54Engine::eval_nll(const int32_t* tokens, size_t len, double* out_mean_nl
     if (!initialized_ || cfg_.rank != 0 || !tokens || len < 2 || !out_mean_nll) return -1;
     if (static_cast<int>(len) > max_ctx_) return -2;
 
+    prefix_.tokens.clear(); // Scoring replaces the cached KV.
     const int32_t n_tok = static_cast<int32_t>(len);
     if (w_.tp.world_size > 1) {
         comm_.send_step(kOpEvalNll);
