@@ -117,6 +117,8 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
         }
     }
 
+    kernels::reserve_scratch_q8();
+
     // 3. Load bundled DFlash2 drafter if enabled & present
     if (opts_.enable_dflash2) {
         if (!load_dflash2_weights(opts_.model_dir, opts_.drafter_dir, weights_.cfg, opts_.rank, opts_.world_size, dflash_weights_, err)) {

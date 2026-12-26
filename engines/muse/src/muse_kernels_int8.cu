@@ -2405,6 +2405,8 @@ __global__ void __launch_bounds__(256, 4) k_bf16_gemv(
 }
 
 // Reusable tiny per-device scratch for internal Q8/H32 quantization when caller didn't pre-quantize
+static constexpr size_t kScratchQ8Elems = static_cast<size_t>(64) * 33280;
+
 struct ScratchQ8 {
     int8_t*        d_xq = nullptr;
     float*         d_dx = nullptr;
@@ -2418,7 +2420,7 @@ struct ScratchQ8 {
         if (d_dx)  cudaFree(d_dx);
         if (d_sx)  cudaFree(d_sx);
         if (d_h32) cudaFree(d_h32);
-        cap_elems = std::max(elems, static_cast<size_t>(64) * 33280);
+        cap_elems = std::max(elems, kScratchQ8Elems);
         MUSE_CUDA_CHECK(cudaMalloc(&d_xq,  cap_elems));
         MUSE_CUDA_CHECK(cudaMalloc(&d_dx,  (cap_elems / 32 + 1) * sizeof(float)));
         MUSE_CUDA_CHECK(cudaMalloc(&d_sx,  (cap_elems / 32 + 1) * sizeof(float)));
@@ -2426,8 +2428,12 @@ struct ScratchQ8 {
     }
 };
 
-static ScratchQ8& scratch_q8() {
-    static ScratchQ8 s;
+// A CUDA graph keeps the pointers it was captured with, so its scratch is allocated before the first capture and stays.
+// A long prompt that needs more gets a buffer of its own.
+static ScratchQ8& scratch_q8(size_t elems) {
+    static ScratchQ8 fixed, large;
+    ScratchQ8& s = elems <= kScratchQ8Elems ? fixed : large;
+    s.ensure(elems);
     return s;
 }
 
@@ -2519,6 +2525,8 @@ static void launch_fused_mlp_tc(
 
 } // namespace
 
+void reserve_scratch_q8() { scratch_q8(1); }
+
 // ============================================================================
 // Public Dispatch Entry Points
 // ============================================================================
@@ -2574,8 +2582,7 @@ static void linear_dispatch_impl(
         const float*  dx = d_dx;
         const float*  sx = d_sx;
         if (!xq || q8_gs != 64) {
-            auto& sc = scratch_q8();
-            sc.ensure(static_cast<size_t>(M) * w.K);
+            auto& sc = scratch_q8(static_cast<size_t>(M) * w.K);
             quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, w.K, 64, stream);
             xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
         }
@@ -2621,8 +2628,7 @@ static void linear_dispatch_impl(
             const int8_t* xq = d_xq;
             const float*  dx = d_dx;
             if (!xq || !x_is_h32 || q8_gs != 64) {
-                auto& sc = scratch_q8();
-                sc.ensure(static_cast<size_t>(M) * w.K);
+                auto& sc = scratch_q8(static_cast<size_t>(M) * w.K);
                 if (x_is_h32) {
                     quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, w.K, 64, stream);
                 } else {
@@ -2647,8 +2653,7 @@ static void linear_dispatch_impl(
         }
         const __nv_bfloat16* x_rot = d_x;
         if (!x_is_h32) {
-            auto& sc = scratch_q8();
-            sc.ensure(static_cast<size_t>(M) * w.K);
+            auto& sc = scratch_q8(static_cast<size_t>(M) * w.K);
             hadamard32_bf16(d_x, sc.d_h32, M, w.K, stream);
             x_rot = sc.d_h32;
         }
@@ -2705,8 +2710,7 @@ void lm_head_forward_indexed_f32(
         const float*  dx = d_dx;
         const float*  sx = d_sx;
         if (!xq || q8_gs != 64) {
-            auto& sc = scratch_q8();
-            sc.ensure(static_cast<size_t>(M) * w_head.K);
+            auto& sc = scratch_q8(static_cast<size_t>(M) * w_head.K);
             quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, w_head.K, 64, stream);
             xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
         }
@@ -2748,8 +2752,7 @@ void fused_qkva_forward(
     const float*  dx = d_dx;
     const float*  sx = d_sx;
     if (!xq || q8_gs != 64) {
-        auto& sc = scratch_q8();
-        sc.ensure(static_cast<size_t>(M) * wq.K);
+        auto& sc = scratch_q8(static_cast<size_t>(M) * wq.K);
         quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wq.K, 64, stream);
         xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
     }
@@ -2815,8 +2818,7 @@ void fused_qkv_forward(
     const float*  dx = d_dx;
     const float*  sx = d_sx;
     if (!xq || q8_gs != 64) {
-        auto& sc = scratch_q8();
-        sc.ensure(static_cast<size_t>(M) * wq.K);
+        auto& sc = scratch_q8(static_cast<size_t>(M) * wq.K);
         quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wq.K, 64, stream);
         xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
     }
@@ -2877,8 +2879,7 @@ void fused_kv_forward(
     const float*  dx = d_dx;
     const float*  sx = d_sx;
     if (!xq || q8_gs != 64) {
-        auto& sc = scratch_q8();
-        sc.ensure(static_cast<size_t>(M) * wk.K);
+        auto& sc = scratch_q8(static_cast<size_t>(M) * wk.K);
         quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wk.K, 64, stream);
         xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
     }
@@ -2937,8 +2938,7 @@ void fused_gate_up_swiglu_forward(
         const float*  dx = d_dx;
         const float*  sx = d_sx;
         if (!xq || q8_gs != 64) {
-            auto& sc = scratch_q8();
-            sc.ensure(static_cast<size_t>(M) * wg.K);
+            auto& sc = scratch_q8(static_cast<size_t>(M) * wg.K);
             quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wg.K, 64, stream);
             xq = sc.d_xq; dx = sc.d_dx; sx = sc.d_sx;
         }
@@ -3015,8 +3015,7 @@ void fused_gate_up_swiglu_forward(
             const int8_t* xq = d_xq;
             const float*  dx = d_dx;
             if (!xq || !x_is_h32 || q8_gs != 64) {
-                auto& sc = scratch_q8();
-                sc.ensure(static_cast<size_t>(M) * wg.K);
+                auto& sc = scratch_q8(static_cast<size_t>(M) * wg.K);
                 if (x_is_h32) quantize_bf16_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wg.K, 64, stream);
                 else          hadamard32_to_q8(d_x, sc.d_xq, sc.d_dx, sc.d_sx, M, wg.K, 64, stream);
                 xq = sc.d_xq; dx = sc.d_dx;
@@ -3033,8 +3032,7 @@ void fused_gate_up_swiglu_forward(
         } else {
             const __nv_bfloat16* x_rot = d_x;
             if (!x_is_h32) {
-                auto& sc = scratch_q8();
-                sc.ensure(static_cast<size_t>(M) * wg.K);
+                auto& sc = scratch_q8(static_cast<size_t>(M) * wg.K);
                 hadamard32_bf16(d_x, sc.d_h32, M, wg.K, stream);
                 x_rot = sc.d_h32;
             }
@@ -3050,8 +3048,7 @@ void fused_gate_up_swiglu_forward(
         }
     } else {
         // Mixed-width fallback (e.g. gate=4b, up=6b): run separately with shared Q8
-        auto& sc = scratch_q8();
-        sc.ensure(static_cast<size_t>(M) * std::max(wg.K, wg.N));
+        auto& sc = scratch_q8(static_cast<size_t>(M) * std::max(wg.K, wg.N));
         linear_forward(wg, d_x, d_act, M, stream, d_xq, d_dx, d_sx, q8_gs, x_is_h32);
         linear_forward(wu, d_x, sc.d_h32, M, stream, d_xq, d_dx, d_sx, q8_gs, x_is_h32);
         // Simple inline SwiGLU

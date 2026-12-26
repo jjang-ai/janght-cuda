@@ -139,6 +139,9 @@ void fused_gate_up_swiglu_forward(
     float*               d_act_sx      = nullptr,
     int                  act_q8_gs     = 64);
 
+// Allocates the scratch memory that captured graphs use. Call it before the first capture: cudaMalloc fails during one.
+void reserve_scratch_q8();
+
 // Quantized/BF16 LM-Head projection -> F32 logits `[M, vocab_loc]` with fused
 // `output_multiplier` and `final_logit_softcapping` (`cap * tanh(logit * mult / cap)`).
 void lm_head_forward_f32(
