@@ -643,7 +643,10 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
     }
 
     reset_sequence();
-    comm_.tcp_barrier();
+    if (!comm_.tcp_barrier()) {
+        if (err) *err = "Startup barrier failed on rank " + std::to_string(cfg_.rank);
+        return false;
+    }
 
     size_t free_b = 0, tot_b = 0;
     cudaMemGetInfo(&free_b, &tot_b);
@@ -2403,13 +2406,13 @@ bool Hy41Engine::generate(
     if (matched > 0) {
         if (matched < state_.seq_len) {
             if (cfg_.world_size > 1 && cfg_.rank == 0) {
-                comm_.send_step(kOpTruncate);
-                comm_.bcast_step(&matched, sizeof(matched));
+                if (!comm_.send_step(kOpTruncate)) return false;
+                if (!comm_.bcast_step(&matched, sizeof(matched))) return false;
             }
             truncate_sequence_to(matched);
         }
     } else {
-        if (cfg_.world_size > 1 && cfg_.rank == 0) comm_.send_step(kOpReset);
+        if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpReset)) return false;
         reset_sequence();
     }
 
@@ -2536,10 +2539,10 @@ bool Hy41Engine::generate(
                 const int K = std::min(cur_draft_k, std::min(kDflyMaxDraft, rem_toks));
                 if (K <= 0) break;
                 if (cfg_.world_size > 1 && cfg_.rank == 0) {
-                    comm_.send_step(kOpDfly);
+                    if (!comm_.send_step(kOpDfly)) return false;
                     DflyHeader dh{next_tok, K, -1, params.temperature, params.top_p, cfg_.dfly_conf_stop,
                                   static_cast<uint8_t>(cfg_.dfly_fuse012 ? 1 : 0), {0, 0, 0}, rng};
-                    comm_.bcast_step(&dh, sizeof(dh));
+                    if (!comm_.bcast_step(&dh, sizeof(dh))) return false;
                 }
                 if (!dfly2_propose(next_tok, d_last_post_norm_, K, params.temperature, params.top_p, rng, draft_toks, greedy ? nullptr : &draft_probs)) {
                     return false;
@@ -2654,7 +2657,7 @@ bool Hy41Engine::compute_prompt_nll(const std::vector<int32_t>& tokens, double& 
     const int n = static_cast<int>(tokens.size());
     if (n < 2 || n > cfg_.prefill_chunk) return false;
 
-    if (cfg_.world_size > 1 && cfg_.rank == 0) comm_.send_step(kOpReset);
+    if (cfg_.world_size > 1 && cfg_.rank == 0 && !comm_.send_step(kOpReset)) return false;
     reset_sequence();
 
     auto row_nll = [](const float* lg, int32_t tgt) -> double {
