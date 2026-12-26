@@ -344,7 +344,6 @@ pack_world_size() {
 
 cmd_start() {
     local orig_args=("$@")
-    local restart_args=("$@")
     local profile="auto" peer="" rank_hosts="" model_arg="" pack="" peer_pack="" tokenizer="" engram_dir="${ENGRAM_DIR_DEFAULT}"
     local local_verbs="" peer_verbs="" peers_arg=""
     local port="8080" listen="0.0.0.0" bind="" max_slots="16" kv_tokens="1048576" ram_prefix_gib="0"
@@ -353,13 +352,6 @@ cmd_start() {
     local vision=0 vision_pack="" no_dspark=0 no_wait=0 fg=0 tcp_port="29620"
 
     while [[ $# -gt 0 ]]; do
-        # Restart may be run from a different directory. Anchor local paths only.
-        case "$1" in
-            --pack|--model|--tokenizer|--engram|--engram-dir|--vision-pack|--build-dir|--pid-file|--log-file)
-                if [[ -n "${2:-}" && "$2" != /* ]]; then
-                    restart_args[${#restart_args[@]} - $# + 1]="$(realpath -m -- "$2" 2>/dev/null || printf '%s/%s' "$PWD" "$2")"
-                fi ;;
-        esac
         case "$1" in
             --profile)               profile="$2"; shift 2 ;;
             --peer)                  peer="$2"; shift 2 ;;
@@ -589,10 +581,11 @@ cmd_start() {
     (umask 077; : > "${ARGS_FILE}")
     chmod 600 "${ARGS_FILE}"
     if [[ "${#orig_args[@]}" -gt 0 ]]; then
-        printf '%q ' "${restart_args[@]}" > "${ARGS_FILE}"
+        printf '%q ' "${orig_args[@]}" > "${ARGS_FILE}"
     else
         printf '%s' "--profile ${profile}" > "${ARGS_FILE}"
     fi
+    echo "$PWD" > "${ARGS_FILE}.dir"
     echo "${port}" > "${PORT_FILE}"
     probe_host_for_bind "${bind}" > "${HOST_FILE}"
 
@@ -798,6 +791,10 @@ cmd_restart() {
         local saved
         saved="$(cat "${ARGS_FILE}")"
         eval "set -- ${saved}"
+        # Relative paths belong to the folder of that start.
+        if [[ -f "${ARGS_FILE}.dir" ]]; then
+            cd "$(cat "${ARGS_FILE}.dir")" || echo "[janght-spark] WARNING: that start's folder is gone, looking for relative paths here" >&2
+        fi
         cmd_start "$@"
     else
         cmd_start --profile auto
