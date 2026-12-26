@@ -401,6 +401,15 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
             if (engram_.local_owns(s))      my_mask |= (1u << s);
             if (engram_.is_ram_resident(s)) my_ram  |= (1u << s);
         }
+        // With one rank no peer can supply a missing table. Keep automatic no-table mode.
+        if (cfg_.world_size == 1 && (my_mask || !cfg.engram_dir.empty())) {
+            for (int s = 0; s < kNumEngramLayers; ++s) {
+                if (my_mask & (1u << s)) continue;
+                if (err) *err = "Cannot open engram_L" + std::to_string(kEngramLayerIds[s]) +
+                                ".bin in " + cfg_.engram_dir + ". Supply all four tables or use --no-engram.";
+                return false;
+            }
+        }
         uint32_t my_packed = my_mask | (my_ram << 8);
         uint32_t all_packed[comm::kMaxWorld]{};
         if (!comm_.allgather_small(&my_packed, all_packed, sizeof(uint32_t))) {
