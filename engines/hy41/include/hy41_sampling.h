@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 namespace hy41 {
@@ -87,5 +88,27 @@ inline bool accept_draft(const float* p, const float* q, int vocab, int32_t draf
     out = total > 0.0 ? draw_token(rest, vocab, total, rng) : draw_token(p, vocab, rng);
     return false;
 }
+
+// repetition_penalty (words of the prompt and the reply), then presence_penalty and frequency_penalty (words of the reply only).
+// Works on raw logits, before the temperature, the filters and any logit mask.
+class TokenPenalties {
+public:
+    TokenPenalties(float repetition, float presence, float frequency, const std::vector<int32_t>& prompt)
+        : repetition_(repetition), presence_(presence), frequency_(frequency) {
+        if (repetition_ != 1.0f) for (int32_t t : prompt) said_[t]; // 0 times in the reply
+    }
+    void note(int32_t tok) { ++said_[tok]; }
+    void apply(float* logits, int vocab) const {
+        for (const auto& [tok, times] : said_) {
+            if (tok < 0 || tok >= vocab) continue;
+            float& l = logits[tok];
+            if (repetition_ != 1.0f) l = l > 0.0f ? l / repetition_ : l * repetition_;
+            if (times > 0) l -= presence_ + frequency_ * static_cast<float>(times);
+        }
+    }
+private:
+    float repetition_, presence_, frequency_;
+    std::unordered_map<int32_t, int> said_; // word -> times in the reply
+};
 
 } // namespace hy41

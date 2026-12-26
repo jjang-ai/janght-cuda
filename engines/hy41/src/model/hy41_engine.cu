@@ -2417,7 +2417,8 @@ bool Hy41Engine::generate(
     const int n_prefill = n_total - matched;
     const bool greedy = (params.temperature <= 1e-6f);
     const bool has_mask = static_cast<bool>(params.logit_mask_fn);
-    const bool need_logits = !greedy || has_mask;
+    const bool has_pen = params.repetition_penalty != 1.0f || params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f;
+    const bool need_logits = !greedy || has_mask || has_pen;
     uint64_t rng = params.seed;
 
     // Under a logit mask the drafter stays on too: drafts are proposed as usual and each verified row is masked before it is judged
@@ -2453,6 +2454,7 @@ bool Hy41Engine::generate(
             if (!ok) logits[v] = -1e30f;
         }
     };
+    TokenPenalties penalties(params.repetition_penalty, params.presence_penalty, params.frequency_penalty, prompt_ids);
     int32_t next_tok = 0;
 
     // 2. Chunked Prefill
@@ -2469,8 +2471,10 @@ bool Hy41Engine::generate(
         }
     }
     if (need_logits) {
+        if (has_pen) penalties.apply(logits_host.data(), kVocab);
         if (has_mask) apply_logit_mask(logits_host.data());
         sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+        if (has_pen) penalties.note(next_tok);
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
 
@@ -2506,8 +2510,10 @@ bool Hy41Engine::generate(
                 return false;
             }
             if (need_logits) {
+                if (has_pen) penalties.apply(logits_host.data(), kVocab);
                 if (has_mask) apply_logit_mask(logits_host.data());
                 sample_token_from_logits(logits_host.data(), kVocab, params, rng, next_tok);
+                if (has_pen) penalties.note(next_tok);
             }
             out_ids.push_back(next_tok);
             if ((on_token && !on_token(next_tok)) || is_stop(next_tok)) break;
@@ -2563,9 +2569,10 @@ bool Hy41Engine::generate(
                 bonus_tok = tgt_greedy[accepted];
             } else {
                 // Accept / redraw against the distribution plain sampling uses (hy41_sampling.h).
-                // Row j is masked for the text up to d_j, so only once d_1..d_j stand: the mask never sees a refused draft.
+                // Row j is penalized and masked for the text up to d_j, so only once d_1..d_j stand: neither ever counts a refused draft.
                 for (;; ++accepted) {
                     float* row = logits_host.data() + static_cast<size_t>(accepted) * kVocab;
+                    if (has_pen) penalties.apply(row, kVocab);
                     if (has_mask) apply_logit_mask(row);
                     if (greedy || accepted == actual_k) {
                         sample_token_from_logits(row, kVocab, params, rng, bonus_tok);
@@ -2575,8 +2582,10 @@ bool Hy41Engine::generate(
                         if (!accept_draft(p_tgt.data(), draft_probs.data() + static_cast<size_t>(accepted) * kVocab, kVocab,
                                           draft_toks[accepted], rng, bonus_tok)) break;
                     }
+                    if (has_pen) penalties.note(draft_toks[accepted]);
                     if (has_mask) out_ids.push_back(draft_toks[accepted]);
                 }
+                if (has_pen) penalties.note(bonus_tok);
                 if (has_mask) out_ids.resize(out_ids.size() - accepted); // emitted below
             }
 

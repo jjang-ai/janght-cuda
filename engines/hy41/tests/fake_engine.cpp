@@ -33,6 +33,9 @@ bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingPara
     for (int32_t id : prompt) log << id << ' ';
     log << std::endl;
 
+    if (const char* path = std::getenv("FAKE_PENALTIES"))
+        std::ofstream(path) << sp.repetition_penalty << ' ' << sp.presence_penalty << ' ' << sp.frequency_penalty;
+
     std::ifstream f(std::getenv("FAKE_REPLY"));
     std::string line, next;
     for (int i = 0; i <= request && std::getline(f, next); ++i) line = next;

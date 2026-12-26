@@ -242,6 +242,17 @@ static double extract_json_num(const std::string& body, const std::string& key, 
     return (end != body.c_str() + p) ? v : def;
 }
 
+// A JSON number within [lo, hi], compared before it is rounded to float. False for anything else, a number in quotes included.
+static bool read_num_in(const std::string& s, size_t i, double lo, double hi, float& out) {
+    const size_t end = std::min(s.find_first_not_of("0123456789+-.eE", i), s.size());
+    if (i >= end || (s[i] != '-' && (s[i] < '0' || s[i] > '9'))) return false;
+    char* stop = nullptr;
+    const double v = std::strtod(s.c_str() + i, &stop);
+    if (stop != s.c_str() + end || (v != 0.0 && !(v >= lo && v <= hi))) return false; // 0 = off
+    out = static_cast<float>(v);
+    return true;
+}
+
 static void extract_json_string_list(const std::string& body, const std::string& key,
                                      std::vector<std::string>& out, size_t p = 0) {
     std::string single;
@@ -667,6 +678,18 @@ static void handle_client(int cfd, ServerState& st) {
     sp.temperature = static_cast<float>(extract_json_num(body, "temperature", 0.0));
     sp.top_p       = static_cast<float>(extract_json_num(body, "top_p", 1.0));
     sp.seed        = static_cast<uint64_t>(extract_json_num(body, "seed", 42));
+    // null means the default. Below 0.01 a repetition penalty can overflow the scores.
+    auto bad_penalty = [&](const char* key, double lo, double hi, float& v) {
+        size_t p = 0;
+        if (!find_json_key(body, key, p) || body.compare(p, 4, "null") == 0 || read_num_in(body, p, lo, hi, v)) return false;
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"%s must be a number from %g to %g%s\"}}", key, lo, hi, lo > 0 ? ", or 0 for off" : "");
+        send_http(cfd, 400, "application/json", msg);
+        return true;
+    };
+    if (bad_penalty("repetition_penalty", 0.01, 100, sp.repetition_penalty) || bad_penalty("presence_penalty", -2, 2, sp.presence_penalty) ||
+        bad_penalty("frequency_penalty", -2, 2, sp.frequency_penalty)) return;
+    if (sp.repetition_penalty == 0.0f) sp.repetition_penalty = 1.0f;
     sp.use_dfly2   = extract_json_bool(body, "use_dfly2", true);
     const bool stream = extract_json_bool(body, "stream", false);
 
