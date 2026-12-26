@@ -799,13 +799,13 @@ static void handle_client(int cfd, ServerState& st) {
 
     std::string reasoning_effort = "high";
     if (!extract_json_string(body, "reasoning_effort", reasoning_effort)) {
-        std::string r_raw;
-        if (extract_json_raw(body, "reasoning", r_raw)) {
-            std::string eff;
-            if (extract_json_string(r_raw, "effort", eff)) {
-                reasoning_effort = (eff == "none" || eff == "no_think") ? "no_think" : "high";
-            }
-        } else if (extract_json_raw(body, "chat_template_kwargs", r_raw)) {
+        // An empty options object (or null) supplies no override.
+        std::string r_raw, eff, flag;
+        if (extract_json_raw(body, "reasoning", r_raw) && extract_json_string(r_raw, "effort", eff)) {
+            reasoning_effort = (eff == "none" || eff == "no_think") ? "no_think" : "high";
+        } else if (extract_json_raw(body, "chat_template_kwargs", r_raw) &&
+                   ((extract_json_raw(r_raw, "enable_thinking", flag) && flag != "null") ||
+                    extract_json_string(r_raw, "reasoning_effort", eff))) {
             if (!extract_json_bool(r_raw, "enable_thinking", true)) {
                 reasoning_effort = "no_think";
             } else {
