@@ -108,6 +108,16 @@ int main() {
     reply(text);
     out = post("/v1/completions", R"({"stream":true,"prompt":"a"})");
     CHECK(valid(out) && joined(out, "text") == text, "completion stream changed");
+    // Seven bytes are held back to recognize a split </think>. The cut may fall inside a character.
+    const std::string thought = text + "123456789";
+    reply(thought + "</think>done");
+    out = post("/v1/responses", R"({"stream":true,"input":"hi","reasoning":{"effort":"high"}})");
+    CHECK(valid(out), "Responses reasoning stream split a character");
+    CHECK(joined(out, "delta") == thought + "done", "Responses reasoning or answer changed");
+    out = post("/v1/messages", R"({"stream":true,"max_tokens":100,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]})");
+    CHECK(valid(out), "Messages thinking stream split a character");
+    CHECK(joined(out, "thinking") == thought && joined(out, "text") == "done", "Messages thinking or answer changed");
+
 
     // Cut by max_tokens in the middle of a character: still valid JSON, streamed or not.
     reply("\u4f60\u597d", false);
