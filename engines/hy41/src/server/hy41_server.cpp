@@ -34,6 +34,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -500,6 +501,15 @@ static std::string build_responses_json(const std::string& rid, int64_t created_
            ",\"total_tokens\":" + std::to_string(input_tokens + output_tokens) + "}}";
 }
 
+// Clients keep these ids and send them back later. A plain count would start over with the server,
+// and an old id would then open someone else's conversation.
+static std::string new_response_id() {
+    std::random_device rd;
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), "resp_%08x%08x%08x%08x", rd(), rd(), rd(), rd());
+    return buf;
+}
+
 struct PrefillGuard {
     std::atomic<int>& cnt;
     bool active = true;
@@ -809,7 +819,7 @@ static void handle_client(int cfd, ServerState& st) {
     }
 
     const uint64_t req_num = st.req_counter.fetch_add(1, std::memory_order_relaxed);
-    const std::string rid = (is_resp ? "resp_" : "hy41-") + std::to_string(req_num);
+    const std::string rid = is_resp ? new_response_id() : "hy41-" + std::to_string(req_num);
     const int64_t created_at = static_cast<int64_t>(std::time(nullptr));
     std::vector<int32_t> out_ids;
     StepTiming tm{};
@@ -839,6 +849,9 @@ static void handle_client(int cfd, ServerState& st) {
     st.eng_fd.store(cfd);
 
     const std::string think_end_tag = "</think:opensource>";
+    static const std::string kEngineError =
+        "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"engine_error\",\"message\":\"The engine failed, see the server log\"}}";
+    bool engine_ok = true;
 
     if (stream) {
         send_sse_headers(cfd);
@@ -872,7 +885,11 @@ static void handle_client(int cfd, ServerState& st) {
             std::string ev = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"" + rid +
                              "\",\"object\":\"response\",\"created_at\":" + std::to_string(created_at) +
                              ",\"status\":\"in_progress\",\"model\":\"" + json_escape(st.cfg.served_name) +
-                             "\",\"output\":[]}}\n\n";
+                             "\",\"output\":[]}}\n\n"
+                             "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,"
+                             "\"item\":{\"id\":\"msg_" + rid + "\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+                             "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" + rid +
+                             "\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n";
             raw_send(ev);
         }
 
@@ -911,7 +928,7 @@ static void handle_client(int cfd, ServerState& st) {
             return emit_piece(finished, is_think_piece);
         };
 
-        st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
+        engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
             // Token 0 arrived: prefill is complete!
             pf_guard.mark_done();
             if (g_stop.load()) return false;
@@ -965,6 +982,10 @@ static void handle_client(int cfd, ServerState& st) {
             emit_piece(pending, in_think);
             pending.clear();
         }
+        if (!engine_ok) {
+            pacer.emit_terminal("event: error\ndata: " + kEngineError + "\n\n", raw_send);
+            return;
+        }
 
         const bool stopped_by_seq = stop_filter.triggered;
         const bool cut = !stopped_by_seq && !out_ids.empty() && out_ids.back() != kEosTokId;
@@ -987,9 +1008,15 @@ static void handle_client(int cfd, ServerState& st) {
                 st.response_store.put(StoredResponse{
                     rid, resp_json, std::move(resp_clean_msgs), resp_instructions, created_at, 0});
             }
+            const std::string part = "{\"type\":\"output_text\",\"text\":\"" + json_escape(resp_acc_text) + "\",\"annotations\":[]}";
             std::string end_ev =
                 "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
                 rid + "\",\"output_index\":0,\"content_index\":0,\"text\":\"" + json_escape(resp_acc_text) + "\"}\n\n"
+                "event: response.content_part.done\ndata: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_" +
+                rid + "\",\"output_index\":0,\"content_index\":0,\"part\":" + part + "}\n\n"
+                "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_" +
+                rid + "\",\"type\":\"message\",\"status\":\"" + (cut ? "incomplete" : "completed") +
+                "\",\"role\":\"assistant\",\"content\":[" + part + "]}}\n\n"
                 "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":" + resp_json + "}\n\n";
             pacer.emit_terminal(end_ev, raw_send);
         } else {
@@ -1008,7 +1035,7 @@ static void handle_client(int cfd, ServerState& st) {
         bool in_think = thinking;
 
         if (stop_filter.active()) {
-            st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
+            engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t tid) -> bool {
                 pf_guard.mark_done();
                 if (g_stop.load() || client_gone(cfd)) return false;
                 if (tid == kEosTokId) return true;
@@ -1028,12 +1055,16 @@ static void handle_client(int cfd, ServerState& st) {
             });
             stop_filter.flush(acc_content);
         } else {
-            st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t) -> bool {
+            engine_ok = st.engine.generate(prompt_ids, sp, out_ids, &tm, [&](int32_t) -> bool {
                 pf_guard.mark_done();
                 return !g_stop.load() && !client_gone(cfd);
             });
         }
         pf_guard.mark_done();
+        if (!engine_ok) {
+            send_http(cfd, 500, "application/json", kEngineError);
+            return;
+        }
 
         const bool stopped_by_seq = stop_filter.triggered;
         const bool cut = !stopped_by_seq && !out_ids.empty() && out_ids.back() != kEosTokId;

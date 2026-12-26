@@ -28,6 +28,8 @@ typedef void* cublasHandle_t;
 #include <utility>
 #include <vector>
 
+#include <pthread.h>
+
 using namespace hy41::json_fsm;
 using namespace hy41::server;
 
@@ -633,6 +635,38 @@ void test_sse_pacer() {
     }
 }
 
+// A schema may chain any number of unions through $ref. Following them must not depend on the size of the stack.
+void* long_union_chain(void*) {
+    std::string defs = "\"d0\":{\"type\":\"integer\"}", props;
+    for (int i = 1; i <= 10000; ++i) {
+        const std::string prev = "{\"$ref\":\"#/$defs/d" + std::to_string(i - 1) + "\"}";
+        defs += ",\"d" + std::to_string(i) + "\":{\"anyOf\":[" + prev + ",{\"type\":\"null\"}]}";
+        if (i % 25 == 0) { // so that each one finds the one before it already compiled
+            props += (props.empty() ? "\"p" : ",\"p") + std::to_string(i) + "\":{\"$ref\":\"#/$defs/d" + std::to_string(i) + "\"}";
+        }
+    }
+    hy41::json_fsm::CompiledSchema schema;
+    std::string err;
+    CHECK(hy41::json_fsm::CompiledSchema::compile("{\"type\":\"object\",\"properties\":{" + props + "},\"$defs\":{" + defs + "}}",
+                                                  schema, &err), "long chain of unions must compile");
+    for (const auto& [text, ok] : {std::pair<std::string, bool>{"{\"p10000\":7}", true}, {"{\"p10000\":null}", true},
+                                   {"{\"p10000\":true}", false}}) {
+        auto st = hy41::json_fsm::FsmState::initial(schema);
+        CHECK(st.advance_bytes(schema, text.data(), text.size()) == ok, "long chain of unions must be followed to its end");
+    }
+    return nullptr;
+}
+
+void test_long_union_chain() {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 << 10);
+    pthread_t t;
+    CHECK(pthread_create(&t, &attr, long_union_chain, nullptr) == 0, "thread must start");
+    pthread_join(t, nullptr);
+    std::printf("ok test_long_union_chain\n");
+}
+
 } // namespace
 
 int main() {
@@ -641,6 +675,7 @@ int main() {
     test_objects_required_64bit_and_additional_props();
     test_enum_const_array_anyof_ref();
     test_bitmask_lru_and_thinking_passthrough();
+    test_long_union_chain();
     test_sse_pacer();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

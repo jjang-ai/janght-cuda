@@ -1,6 +1,7 @@
 // CPU stand-in for Hy41Engine, so the real server and tokenizer can be tested without a GPU.
 // Replays the token ids in $FAKE_REPLY (one line per request, the last line repeats) and
 // appends the prompt ids of each request to $FAKE_PROMPTS. $FAKE_DELAY_MS slows each token.
+// $FAKE_FAIL_AFTER makes generate() fail after that many tokens.
 #include "hy41_engine.h"
 
 #include <atomic>
@@ -44,7 +45,9 @@ bool Hy41Engine::generate(const std::vector<int32_t>& prompt, const SamplingPara
     std::istringstream ids(line);
     int32_t id;
     std::vector<uint64_t> bitset;
+    const char* fail = std::getenv("FAKE_FAIL_AFTER");
     while (ids >> id) {
+        if (fail && static_cast<int>(out.size()) >= std::atoi(fail)) return false;
         if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
         if (sp.logit_mask_fn) {
             bitset.assign((kVocab + 63) / 64, 0ULL);
