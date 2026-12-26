@@ -380,6 +380,7 @@ cmd_start() {
     done
     # A whitespace-only --api-key must not wipe out a key set in the environment.
     api_key="$(trim_ws "${api_key}")"
+    local cli_key="${api_key}"
     if [[ -z "${api_key}" ]]; then
         api_key="$(trim_ws "${DS41_API_KEY:-}")"
     fi
@@ -508,8 +509,11 @@ cmd_start() {
     fi
     # Pass the key through the environment (janght-serve reads JANGHT_API_KEY / DS41_API_KEY), not argv,
     # so it doesn't show up in `ps` output.
-    if [[ -n "${api_key}" ]]; then
-        export DS41_API_KEY="${api_key}"
+    if [[ -n "${cli_key}" ]]; then
+        unset JANGHT_API_KEY  # Otherwise the server prefers it to the explicit option.
+        export DS41_API_KEY="${cli_key}"
+    elif [[ -n "$(trim_ws "${JANGHT_API_KEY:-}")" ]]; then
+        api_key="${JANGHT_API_KEY}"
     fi
     warn_if_open_bind "${bind}" "${api_key}" janght-rtxpro
 
