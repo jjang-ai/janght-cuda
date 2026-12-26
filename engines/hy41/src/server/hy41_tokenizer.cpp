@@ -92,10 +92,10 @@ static bool parse_jstr(const std::string& s, size_t& i, std::string& out) {
     return false;
 }
 
-static void skip_jval(const std::string& s, size_t& i) {
+static bool skip_jval(const std::string& s, size_t& i) {
     skip_ws(s, i);
-    if (i >= s.size()) return;
-    if (s[i] == '"') { std::string tmp; parse_jstr(s, i, tmp); return; }
+    if (i >= s.size()) return false;
+    if (s[i] == '"') { std::string tmp; return parse_jstr(s, i, tmp); }
     if (s[i] == '{' || s[i] == '[') {
         int d = 0;
         bool in_s = false;
@@ -110,9 +110,10 @@ static void skip_jval(const std::string& s, size_t& i) {
                 else if (c == '}' || c == ']') { if (--d <= 0) break; }
             }
         }
-        return;
+        return d == 0;
     }
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\n' && s[i] != '\r') ++i;
+    return true;
 }
 
 struct ByteLevelTables {
@@ -246,6 +247,14 @@ bool Hy41Tokenizer::load(const std::string& path, std::string* err) {
     std::ostringstream ss;
     ss << ifs.rdbuf();
     std::string s = ss.str();
+
+    // The field readers below stop at EOF, even halfway through a vocabulary.
+    size_t end = 0;
+    skip_ws(s, end);
+    if (end == s.size() || s[end] != '{' || !skip_jval(s, end)) {
+        if (err) *err = "Incomplete tokenizer.json: " + path;
+        return false;
+    }
 
     auto im = std::make_shared<Impl>();
     im->id_to_tok.resize(kVocab);
