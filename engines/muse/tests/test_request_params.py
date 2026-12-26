@@ -1,5 +1,5 @@
 """CPU-only: fake byte tokenizer + fake muse_server around the real front end."""
-import http.client, json, os, sys, threading, types, unittest
+import http.client, json, os, socket, sys, threading, types, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SPECIAL = {"<|begin_of_text|>": 1000, "<|end_of_text|>": 1001, "<|start|>": 1002,
@@ -73,6 +73,11 @@ class FrontEndCase(unittest.TestCase):
             return resp.status, resp.read().decode()
         finally:
             conn.close()
+
+    def test_request_larger_than_32_mib_is_refused(self):
+        with socket.create_connection(("127.0.0.1", self.front.server_port), 5) as c:
+            c.sendall(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 300000000\r\n\r\n" + b" " * 100000)
+            self.assertIn(b" 413 ", c.recv(100))
 
     @staticmethod
     def events(raw):

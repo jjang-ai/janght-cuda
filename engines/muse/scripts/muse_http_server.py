@@ -52,6 +52,8 @@ from transformers import AutoTokenizer  # noqa: E402
 # Incremental UTF-8 safe token decoder & Muse-Glimmer Channel / ATEM Parser
 # ----------------------------------------------------------------------------
 
+MAX_REQUEST_BYTES = 32 << 20  # as in janght-serve
+
 _RE_INVOKE = re.compile(
     r'<atem:invoke\s+name="([^"]+)"[^>]*>(.*?)</atem:invoke>',
     re.DOTALL,
@@ -1303,6 +1305,17 @@ class MuseHTTPHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self) -> Optional[Dict[str, Any]]:
         cl = int(self.headers.get("Content-Length", "0") or "0")
+        if cl > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            self._send_json(413, {"error": {"message": "request larger than 32 MiB", "type": "invalid_request_error"}})
+            end = time.monotonic() + 2  # closing with unread data would reset the connection before the client has the answer
+            self.connection.settimeout(1)
+            try:
+                while time.monotonic() < end and self.rfile.read1(65536):
+                    pass
+            except OSError:
+                pass
+            return None
         raw = self.rfile.read(cl) if cl > 0 else b"{}"
         try:
             obj = json.loads(raw.decode("utf-8"))

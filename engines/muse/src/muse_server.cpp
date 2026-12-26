@@ -17,6 +17,7 @@
 #include "muse_json_fsm.h"
 
 #include <arpa/inet.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -25,13 +26,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -102,6 +108,106 @@ static std::string http_json(int code, const char* msg, const std::string& body)
        << "Content-Length: " << body.size() << "\r\n"
        << "Connection: close\r\n\r\n" << body;
     return os.str();
+}
+
+static constexpr size_t kMaxRequestBytes = 32u << 20; // as in janght-serve
+static constexpr int kClientTimeoutSec = 30;          // silence after which a client is given up
+static constexpr int kMaxReaders = 128;
+static constexpr size_t kMaxWaiting = 64;             // whole requests that wait for the engine
+static constexpr size_t kMaxHeldBytes = 128u << 20;   // all requests that are being read or wait, together
+
+struct Request { int fd; std::string head, body; size_t held; };
+
+// Whole requests that wait for the engine, and how many are still being read.
+struct Inbox {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Request> ready;
+    std::atomic<int> readers{0};
+    std::atomic<size_t> held{0};
+};
+
+static bool connection_broken(int fd) {
+    char c;
+    return ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+}
+
+// Makes room by dropping the waiting requests whose client has closed. Only when room is needed: a client may
+// also close just its sending side and still want the answer, which looks the same from here. Needs in.mu.
+static void drop_closed(Inbox& in) {
+    for (auto it = in.ready.begin(); it != in.ready.end();) {
+        char c;
+        // One look only: a reset is reported once, the next look says "closed".
+        const ssize_t r = ::recv(it->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) { ++it; continue; }
+        in.held -= it->held;
+        ::close(it->fd);
+        it = in.ready.erase(it);
+    }
+}
+
+static void refuse(int cfd, int status, const char* reason, const char* message) {
+    send_str(cfd, http_json(status, reason, std::string("{\"error\":\"") + message + "\"}"));
+    // Read on for a moment: closing with unread data would reset the connection before the client has the answer.
+    ::shutdown(cfd, SHUT_WR);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const struct timeval tv{1, 0};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[65536];
+    while (std::chrono::steady_clock::now() < end && ::recv(cfd, buf, sizeof(buf), 0) > 0) {}
+    ::close(cfd);
+}
+
+// Reads one request into the inbox. Runs in its own thread, so that a slow client holds up nobody.
+static void read_request(int cfd, Inbox& in) {
+    std::string req;
+    char buf[65536];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+    while (true) {
+        ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+        if (r <= 0) { in.held -= req.size(); ::close(cfd); return; } // gone, or silent for too long
+        const bool too_large = req.size() + static_cast<size_t>(r) > kMaxRequestBytes;
+        bool full = !too_large && (in.held += static_cast<size_t>(r)) > kMaxHeldBytes;
+        if (full) {
+            std::lock_guard<std::mutex> lk(in.mu);
+            drop_closed(in);
+            full = in.held > kMaxHeldBytes;
+        }
+        if (too_large || full) {
+            in.held -= req.size() + (too_large ? 0 : static_cast<size_t>(r));
+            std::string().swap(req);
+            if (too_large) refuse(cfd, 413, "Payload Too Large", "request larger than 32 MiB");
+            else refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
+            return;
+        }
+        req.append(buf, static_cast<size_t>(r));
+        if (hdr_end == std::string::npos) {
+            hdr_end = req.find("\r\n\r\n");
+            if (hdr_end != std::string::npos) {
+                size_t cl = req.find("Content-Length:");
+                if (cl == std::string::npos) cl = req.find("content-length:");
+                if (cl != std::string::npos && cl < hdr_end) {
+                    content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl + 15, nullptr, 10));
+                }
+            }
+        }
+        if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+    }
+    Request whole{cfd, req.substr(0, hdr_end), req.substr(hdr_end + 4, content_len), req.size()};
+    std::string().swap(req);
+    {
+        std::lock_guard<std::mutex> lk(in.mu);
+        if (in.ready.size() >= kMaxWaiting) drop_closed(in);
+        if (in.ready.size() < kMaxWaiting) {
+            in.ready.push_back(std::move(whole));
+            in.cv.notify_one();
+            return;
+        }
+    }
+    std::string().swap(whole.body); // refuse() takes a while: free the memory before others may use its share
+    in.held -= whole.held;
+    refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
 }
 
 static double extract_num(const std::string& body, const std::string& key, double def) {
@@ -214,6 +320,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Otherwise glibc keeps the memory of finished large requests, up to 64 MiB for each thread that read one.
+    ::mallopt(M_MMAP_THRESHOLD, 1 << 20);
+
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -249,35 +358,38 @@ int main(int argc, char** argv) {
         return !compiled_vocab.empty();
     };
 
-    while (!g_stop.load()) {
-        struct timeval tv{0, 250000};
-        fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
-        if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
-        int cfd = ::accept(lfd, nullptr, nullptr);
-        if (cfd < 0) continue;
-        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-        std::string req;
-        char buf[65536];
-        size_t hdr_end = std::string::npos;
-        size_t content_len = 0;
-        while (true) {
-            ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
-            if (r <= 0) break;
-            req.append(buf, static_cast<size_t>(r));
-            if (hdr_end == std::string::npos) {
-                hdr_end = req.find("\r\n\r\n");
-                if (hdr_end != std::string::npos) {
-                    size_t cl = req.find("Content-Length:");
-                    if (cl == std::string::npos) cl = req.find("content-length:");
-                    if (cl != std::string::npos && cl < hdr_end) {
-                        content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl + 15, nullptr, 10));
-                    }
-                }
-            }
-            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+    const auto shared = std::make_shared<Inbox>(); // the readers share it: one may still wait for its client at the end
+    Inbox& inbox = *shared;
+    std::thread acceptor([&] {
+        while (!g_stop.load()) {
+            struct timeval tv{0, 250000};
+            fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
+            if (inbox.readers.load() >= kMaxReaders) { ::usleep(10000); continue; }
+            if (::select(lfd + 1, &rfds, nullptr, nullptr, &tv) <= 0) continue;
+            int cfd = ::accept(lfd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            const struct timeval io_timeout{kClientTimeoutSec, 0};
+            ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout));
+            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout));
+            ++inbox.readers;
+            std::thread([cfd, shared] { read_request(cfd, *shared); --shared->readers; }).detach();
         }
-        std::string body = (hdr_end != std::string::npos) ? req.substr(hdr_end + 4, content_len) : "";
+    });
+
+    while (!g_stop.load()) {
+        Request r;
+        {
+            std::unique_lock<std::mutex> lk(inbox.mu);
+            if (!inbox.cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !inbox.ready.empty(); })) continue;
+            r = std::move(inbox.ready.front());
+            inbox.ready.pop_front();
+            inbox.held -= r.held;
+        }
+        if (connection_broken(r.fd)) { ::close(r.fd); continue; }
+        const int cfd = r.fd;
+        const std::string& req = r.head;
+        const std::string& body = r.body;
 
         if (req.rfind("GET /health", 0) == 0) {
             std::ostringstream os;
@@ -527,6 +639,7 @@ int main(int argc, char** argv) {
         }
         ::close(cfd);
     }
+    acceptor.join();
     ::close(lfd);
     return 0;
 }
