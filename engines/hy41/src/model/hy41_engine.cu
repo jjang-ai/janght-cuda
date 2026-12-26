@@ -444,6 +444,8 @@ bool Hy41Engine::init(const EngineConfig& cfg, std::string* err) {
 
     // 3b. Wave 6C: Gather full-head DP-Prefill MXFP8 weights (~5.93 GiB in ~0.16s, ZERO Attention AllReduces!)
     if (want_mxfp8 && cfg_.world_size > 1) {
+        // Work areas and 64K tokens of context take ~6 GiB on two Sparks, the Engram LRU up to 7 GiB, more context 23 KiB a token.
+        weights_.dp_spare_bytes = (14ULL << 30) + static_cast<size_t>(std::max(cfg_.max_seq_len - 65536, 0)) * (24ULL << 10);
         if (!weights_.build_dp_prefill_weights(comm_, err)) return false;
     }
 
