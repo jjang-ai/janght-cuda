@@ -1147,6 +1147,19 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
     if (weights_.is_uma && comm_.is_distributed() && !comm_.is_pcie_p2p() && weights_.embed.valid()) {
         const auto& em = weights_.embed;
         const size_t W = static_cast<size_t>(weights_.world_size);
+        // The copy needs every rank. If one has no room, none may start it, or the others wait for ever.
+        auto alloc_full_embed = [&](size_t bytes) {
+            int32_t have = (cudaMalloc(&d_embed_full_slab_, bytes) == cudaSuccess) ? 1 : 0;
+            int32_t all_h[comm::kMaxWorld]{};
+            if (!comm_.allgather_small(&have, all_h, sizeof(int32_t))) die("Full embed consensus failed");
+            if (std::count(all_h, all_h + weights_.world_size, 1) == weights_.world_size) return true;
+            if (have) cudaFree(d_embed_full_slab_);
+            d_embed_full_slab_ = nullptr;
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[ds41j] Rank %d: no room for the full embed (%.1f MiB) %s, keeping it sharded\n",
+                         weights_.rank, bytes / (1024.0 * 1024.0), have ? "on another rank" : "here");
+            return false;
+        };
         int slot = 0;   // the peer writes our buffer without waiting for us: alternate, so it never hits a piece still being copied out
         auto allgather_bytes = [&](const void* d_src, uint8_t* d_dst, size_t rank_b) {
             if (comm_.is_roce_tp4()) {
@@ -1173,7 +1186,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
         if (em.bits == 16) {
             const size_t w_rank_b = static_cast<size_t>(em.N) * static_cast<size_t>(em.K) * sizeof(__nv_bfloat16);
             const size_t tot_b    = W * w_rank_b;
-            if (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) {
+            if (alloc_full_embed(tot_b)) {
                 allgather_bytes(em.bf16_weight, d_embed_full_slab_, w_rank_b);
                 CUDA_CHECK(cudaStreamSynchronize(stream_));
                 embed_active_.bf16_weight = d_embed_full_slab_;
@@ -1195,7 +1208,7 @@ janght_rc_t Engine::init(const janght_config_t& cfg, int device_id, comm::PcieCo
             const size_t off_sc = (W * w_rank_b + 255ULL) & ~255ULL;
             const size_t off_bi = (off_sc + W * sb_rank_b + 255ULL) & ~255ULL;
             const size_t tot_b  = off_bi + W * sb_rank_b;
-            if (cudaMalloc(&d_embed_full_slab_, tot_b) == cudaSuccess) {
+            if (alloc_full_embed(tot_b)) {
                 allgather_bytes(em.weight, d_embed_full_slab_,          w_rank_b);
                 allgather_bytes(em.scales, d_embed_full_slab_ + off_sc, sb_rank_b);
                 allgather_bytes(em.biases, d_embed_full_slab_ + off_bi, sb_rank_b);
