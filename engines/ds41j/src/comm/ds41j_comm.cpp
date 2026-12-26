@@ -1968,6 +1968,9 @@ struct DirectComm::Impl {
     bool tp4_bcast_host_r0(int rank, int slot, void* buf, size_t nbytes,
                            size_t buf_bytes, void* h_send_0, void* h_recv_cw, void* h_recv_ccw, void* h_recv_opp) {
         if (nbytes == 0) return true;
+        // 0. An idle ring means the network is done, not the GPU: after a prompt chunk (no host sync) kernels may still be
+        // copying the last exchange out of this slot.
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
         // 1. 2-hop Ready-To-Receive (RTR) on hop=2 proves all 4 ranks finished prior GPU ops on slot
         if (rank == 2) {
             if (!tp4_post_dir(ccw_rails, tp4_ccw_n, Tp4BufKind::SendCw, slot, 0, slot, kPeerCw,  0, 0ULL, 2u, false) ||
