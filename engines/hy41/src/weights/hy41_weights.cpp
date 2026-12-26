@@ -932,6 +932,7 @@ bool ModelWeights::build_dp_prefill_weights(comm::DirectComm& comm, std::string*
                            cudaMalloc(&d_dp_arena_, tot) == cudaSuccess &&
                            cudaMalloc(&d_tmp_fp8, max_tmp_fp8) == cudaSuccess &&
                            cudaMalloc(&d_tmp_sc, max_tmp_sc) == cudaSuccess ? 1u : 0u;
+    if (!my_ok) (void)cudaGetLastError();
     uint32_t all_ok[comm::kMaxWorld]{};
     const bool voted = comm.allgather_small(&my_ok, all_ok, sizeof(uint32_t));
     int no_room = -1;

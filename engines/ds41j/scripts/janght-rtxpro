@@ -354,7 +354,7 @@ cmd_start() {
         case "$1" in
             --pack|--model|--tokenizer|--engram|--engram-dir|--vision-pack|--build-dir|--pid-file|--log-file)
                 if [[ -n "${2:-}" && "$2" != /* ]]; then
-                    restart_args[${#restart_args[@]} - $# + 1]="$PWD/$2"
+                    restart_args[${#restart_args[@]} - $# + 1]="$(realpath -m -- "$2" 2>/dev/null || printf '%s/%s' "$PWD" "$2")"
                 fi ;;
         esac
         case "$1" in

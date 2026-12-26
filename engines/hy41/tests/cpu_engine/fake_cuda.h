@@ -27,6 +27,7 @@ template <class T> cudaError_t cudaHostAlloc(T** p, size_t n, unsigned) { return
 inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t) { return cudaMemcpy(dst, src, n, kind); }
 inline cudaError_t cudaMemset(void* p, int v, size_t n) { std::memset(p, v, n); return cudaSuccess; }
 inline const char* cudaGetErrorString(cudaError_t) { return "error"; }
+inline cudaError_t cudaGetLastError() { return cudaSuccess; }
 inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
 inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
 enum cudaDeviceAttr { cudaDevAttrIntegrated };

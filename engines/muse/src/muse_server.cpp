@@ -200,18 +200,25 @@ static void read_request(int cfd, Inbox& in) {
     char buf[65536];
     size_t hdr_end = std::string::npos;
     size_t content_len = 0;
+    bool is_health_probe = false;
     while (true) {
         ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
-        if (r <= 0) { in.held -= req.size(); ::close(cfd); return; } // gone, or silent for too long
-        const bool too_large = req.size() + static_cast<size_t>(r) > kMaxRequestBytes;
-        bool full = !too_large && (in.held += static_cast<size_t>(r)) > kMaxHeldBytes;
-        if (full) {
-            std::lock_guard<std::mutex> lk(in.mu);
-            drop_closed(in);
-            full = in.held > kMaxHeldBytes;
+        if (r <= 0) { if (!is_health_probe) in.held -= req.size(); ::close(cfd); return; } // gone, or silent for too long
+        if (req.empty() && r >= 11 && std::memcmp(buf, "GET /health", 11) == 0) {
+            is_health_probe = true;
+        }
+        const bool too_large = req.size() + static_cast<size_t>(r) > (is_health_probe ? 4096u : kMaxRequestBytes);
+        bool full = false;
+        if (!too_large && !is_health_probe) {
+            full = (in.held += static_cast<size_t>(r)) > kMaxHeldBytes;
+            if (full) {
+                std::lock_guard<std::mutex> lk(in.mu);
+                drop_closed(in);
+                full = in.held > kMaxHeldBytes;
+            }
         }
         if (too_large || full) {
-            in.held -= req.size() + (too_large ? 0 : static_cast<size_t>(r));
+            if (!is_health_probe) in.held -= req.size() + (too_large ? 0 : static_cast<size_t>(r));
             std::string().swap(req);
             if (too_large) refuse(cfd, 413, "Payload Too Large", "request larger than 32 MiB");
             else refuse(cfd, 503, "Service Unavailable", "too many requests are waiting");
@@ -231,7 +238,7 @@ static void read_request(int cfd, Inbox& in) {
         if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
     }
     if (req.rfind("GET /health", 0) == 0) {
-        in.held -= req.size();
+        if (!is_health_probe) in.held -= req.size();
         std::string reply;
         {
             std::lock_guard<std::mutex> lk(in.mu);

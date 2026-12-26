@@ -2175,6 +2175,7 @@ static int read_chunks(const std::string& req, size_t& at, std::string& body) {
         if (n > (1ULL << 40)) return -1;
         if (n == 0) return req.find("\r\n\r\n", eol) != std::string::npos; // trailers, if any, end with an empty line
         if (req.size() < eol + 2 + n + 2) return 0;
+        if (req.compare(eol + 2 + n, 2, "\r\n") != 0) return -1;
         body.append(req, eol + 2, n);
         at = eol + 2 + n + 2;
     }
@@ -2199,7 +2200,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             if (header_end != std::string::npos) {
                 std::string hdrs = req.substr(0, header_end);
                 content_len = static_cast<size_t>(std::strtoull(header_value(hdrs, "content-length").c_str(), nullptr, 10));
-                chunked = header_value(hdrs, "transfer-encoding").find("chunked") != std::string::npos;
+                std::string te = header_value(hdrs, "transfer-encoding");
+                std::transform(te.begin(), te.end(), te.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                chunked = te.find("chunked") != std::string::npos;
                 if (chunked) { content_len = 0; chunk_at = header_end + 4; }
             }
         }

@@ -833,6 +833,7 @@ bool Hy41Engine::run_chat_step(int op, int arg, bool* room) {
     } else {
         c.bytes = chat_bytes(state_.seq_len, state_.dsa[0].group_count, arg);
         ok = free_b >= kChatKeepFree + c.bytes && cudaMalloc(&c.d_rows, c.bytes) == cudaSuccess;
+        if (!ok) (void)cudaGetLastError();
     }
     const bool reached = comm_.allgather_small(&ok, all_ok, sizeof(ok));
     bool all = reached;

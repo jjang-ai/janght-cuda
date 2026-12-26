@@ -1888,7 +1888,8 @@ int Glm54Engine::generate(
         }
     }
 
-    const bool need_full_logits = (params.temperature > 0.0f || params.repetition_penalty != 1.0f ||
+    const bool need_full_logits = (params.temperature > 0.0f ||
+                                   (params.repetition_penalty > 0.0f && params.repetition_penalty != 1.0f) ||
                                    params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f);
     std::vector<float> full_logits;
     if (need_full_logits) full_logits.resize(kVocabSize);
