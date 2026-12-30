@@ -134,6 +134,13 @@ int main() {
             CHECK(has(r, "event: response.incomplete\n") && has(r, R"("type":"response.incomplete")") &&
                   !has(r, "response.completed"), "length cut announced as completed");
         }
+        for (auto limits : {R"("max_output_tokens":2,"max_tokens":1)",
+                            R"("max_tokens":1,"max_output_tokens":2)",
+                            R"("max_output_tokens":null,"max_tokens":2)", R"("max_tokens":2)"}) {
+            r = post("/v1/responses", start + R"("input":"go",)" + limits + "}");
+            CHECK(g_sp.max_tokens == 2 && has(r, R"("output_text":"ab")") &&
+                  has(r, R"("max_output_tokens":2)"), "wrong response limit for %s", limits);
+        }
         const auto room = 16384 - g_prompt.size();
         for (size_t extra : {size_t{0}, room - 3}) {
             r = post("/v1/responses", start + R"("max_output_tokens":4294967296,"input":"go)" +

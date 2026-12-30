@@ -1857,7 +1857,8 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         else if (k == "max_output_tokens" || k == "max_tokens") {
             const size_t start = i;
             skip_jval(body, i);
-            rr.output_limit = body.substr(start, i - start);
+            if (k == "max_output_tokens" || rr.output_limit.empty())
+                rr.output_limit = body.substr(start, i - start);
         } else if (k == "stop" || k == "stop_sequences") {
             parse_stop_field(body, i, rr.base.stop_sequences);
         } else if (k == "reasoning" && i < body.size() && body[i] == '{') {
