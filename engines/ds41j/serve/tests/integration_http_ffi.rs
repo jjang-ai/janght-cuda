@@ -1894,6 +1894,28 @@ async fn test_completions_echo_and_stream_are_honoured_with_and_without_logprobs
         assert_eq!(echoed["text"], format!("Once upon{plain}"), "stream={stream}");
         assert_eq!(run(json!({}), stream).await.0["text"], plain);
     }
+    // Zero asks for token scores without alternatives. False still means off.
+    for stream in [false, true] {
+        let req = json!({"echo": true, "logprobs": 0, "max_tokens": 0});
+        let (choice, usage) = run(req, stream).await;
+        assert_eq!(usage["completion_tokens"], 0);
+        assert_eq!(choice["text"], "Once upon");
+        let lp = &choice["logprobs"];
+        let scores = lp["token_logprobs"].as_array().unwrap();
+        assert_eq!(scores.len(), "Once upon".len());
+        assert!(scores[0].is_null() && scores[1..].iter().all(Value::is_number));
+        assert!(lp["top_logprobs"].is_null());
+        let off = run(json!({"echo": true, "logprobs": false}), stream).await.0;
+        assert!(off["logprobs"].is_null());
+        // A reply that writes something is sampled and stopped as always.
+        for more in [json!({}), json!({"max_tokens": 1}), json!({"max_tokens": 1, "stop": &plain[..1]})] {
+            let mut req = json!({"echo": true, "logprobs": 0});
+            req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let zero = run(req.clone(), stream).await;
+            req["logprobs"] = json!(false);
+            assert_eq!(zero, run(req, stream).await);
+        }
+    }
     // Requesting prompt scores does not echo the prompt by default.
     for stream in [false, true] {
         for limit in [1, 0] {

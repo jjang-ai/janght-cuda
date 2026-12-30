@@ -863,7 +863,15 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
             return;
         }
     };
-    let prompt_lp_mode = (echo && logprobs_on) || prompt_logprobs_on;
+    let zero_tokens = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+        .iter()
+        .find_map(|k| root.get(*k).filter(|v| !v.is_null()))
+        .and_then(|v| v.as_i64())
+        == Some(0);
+    // Zero means scores without alternatives. The scorer picks its extra token greedily and knows
+    // no stop texts, so it only takes over when nothing is to be written.
+    let score_only = zero_tokens && val["logprobs"].as_i64() == Some(0);
+    let prompt_lp_mode = (echo && (logprobs_on || score_only)) || prompt_logprobs_on;
     let explicit_max = match parse_explicit_max_tokens(
         root,
         &["max_tokens", "max_completion_tokens", "max_output_tokens"],
@@ -871,13 +879,7 @@ pub async fn handle_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDisconne
         Ok(m) => m,
         Err(e) => {
             // Allow `max_tokens: 0` strictly for prompt-logprobs / echo NLL evaluation
-            let zero_ok = prompt_lp_mode
-                && ["max_tokens", "max_completion_tokens", "max_output_tokens"]
-                    .iter()
-                    .find_map(|k| root.get(*k).filter(|v| !v.is_null()))
-                    .and_then(|v| v.as_i64())
-                    == Some(0);
-            if zero_ok {
+            if prompt_lp_mode && zero_tokens {
                 Some(0)
             } else {
                 let _ = write_json_response(stream, 400, &e.to_openai_json()).await;
