@@ -7,7 +7,7 @@
 // Supported JSON Schema subset:
 //   - type: object, array, string, integer, number, boolean, null, and arrays
 //           of types (e.g. ["string", "null"])
-//   - properties, required (64-bit required_mask / seen_mask),
+//   - properties, required,
 //     additionalProperties (false, true, or subschema)
 //   - enum (string & scalar literals), const, items, minItems, maxItems
 //   - anyOf, oneOf, $defs / definitions + local $ref
@@ -428,7 +428,7 @@ struct SchemaNode {
         std::string name;        // unescaped property name
         std::string escaped_key; // canonical JSON quoted key "\"...\""
         uint32_t    schema_id = 0;
-        uint8_t     bit_index = 255; // 0..63 for 64-bit required/seen bitmask
+        uint32_t    bit_index = UINT32_MAX;
     };
 
     Kind kind = kAny;
@@ -437,6 +437,7 @@ struct SchemaNode {
     std::vector<PropEntry> props;
     uint64_t required_mask        = 0;
     uint64_t all_props_mask       = 0;
+    std::vector<uint32_t> required_high;
     bool     allow_additional     = true;
     uint32_t additional_schema_id = 0; // kAnyId
 
@@ -626,6 +627,9 @@ private:
             std::sort(n.props.begin(), n.props.end(),
                       [](const auto& a, const auto& b) { return a.name < b.name; });
         }
+        // A name has only one lookup result, even if declared twice.
+        n.props.erase(std::unique(n.props.begin(), n.props.end(),
+            [](const auto& a, const auto& b) { return a.name == b.name; }), n.props.end());
 
         n.all_props_mask = 0;
         n.required_mask = 0;
@@ -644,6 +648,23 @@ private:
             }
         }
 
+        // Keep the first word's assignments, even when required names get bits first.
+        if (n.props.size() > 64) {
+            std::unordered_map<std::string, uint32_t> high;
+            uint32_t next = 64;
+            for (auto& p : n.props) {
+                if (p.bit_index != UINT32_MAX) continue;
+                p.bit_index = next++;
+                high.emplace(p.name, p.bit_index);
+            }
+            if (const auto* req = v.find("required")) {
+                for (const auto& r : req->arr) {
+                    if (r.kind != detail::JsonValue::kString) continue;
+                    auto it = high.find(r.sval);
+                    if (it != high.end()) n.required_high.push_back(it->second);
+                }
+            }
+        }
         uint32_t id = static_cast<uint32_t>(nodes_.size());
         nodes_.push_back(std::move(n));
         return id;
@@ -803,7 +824,7 @@ private:
 };
 
 // ============================================================================
-// Compact POD Parser Frame & Deterministic NFA Branch-Set State
+// Parser Frame & Deterministic NFA Branch-Set State
 // ============================================================================
 struct Frame {
     enum Kind : uint8_t {
@@ -865,16 +886,40 @@ struct Frame {
     uint8_t  aux1       = 0; // lead_ws / trail_ws / utf8_rem in kObjKeyOpen / oneof forwarded
     uint32_t schema_id  = 0;
     uint32_t count      = 0; // array item count / hex accumulator / oneof branch_idx
-    uint16_t lo         = 0; // enum / prop range lo
-    uint16_t hi         = 0; // enum / prop range hi
-    uint16_t pos        = 0; // literal/key byte offset
-    int16_t  cur_prop   = -1;// matched property index for kObject
+    uint32_t lo         = 0; // enum / prop range lo
+    uint32_t hi         = 0; // enum / prop range hi
+    uint32_t pos        = 0; // literal/key byte offset
+    int32_t  cur_prop   = -1;// matched property index for kObject
     uint64_t seen_mask  = 0; // 64-bit seen properties bitmask for kObject
+
+    // No allocation for the first 64 fields. Only a completed key adds a bit.
+    std::vector<uint64_t> seen_high;
+
+    bool seen(size_t i) const noexcept {
+        if (i < 64) return seen_mask & (1ULL << i);
+        return i / 64 <= seen_high.size() && (seen_high[i / 64 - 1] & (1ULL << (i % 64)));
+    }
+    bool mark(size_t i) {
+        if (seen(i)) return false;
+        if (i < 64) seen_mask |= 1ULL << i;
+        else {
+            if (seen_high.size() < i / 64) seen_high.resize(i / 64);
+            seen_high[i / 64 - 1] |= 1ULL << (i % 64);
+        }
+        return true;
+    }
+
+    bool complete(const SchemaNode& n) const noexcept {
+        if ((seen_mask & n.required_mask) != n.required_mask) return false;
+        for (auto i : n.required_high) if (!seen(i)) return false;
+        return true;
+    }
 
     bool operator==(const Frame& o) const noexcept {
         return kind == o.kind && sub == o.sub && aux0 == o.aux0 && aux1 == o.aux1 &&
                schema_id == o.schema_id && count == o.count && lo == o.lo && hi == o.hi &&
-               pos == o.pos && cur_prop == o.cur_prop && seen_mask == o.seen_mask;
+               pos == o.pos && cur_prop == o.cur_prop && seen_mask == o.seen_mask &&
+               seen_high == o.seen_high;
     }
 
     bool operator<(const Frame& o) const noexcept {
@@ -888,7 +933,8 @@ struct Frame {
         if (hi != o.hi) return hi < o.hi;
         if (pos != o.pos) return pos < o.pos;
         if (cur_prop != o.cur_prop) return cur_prop < o.cur_prop;
-        return seen_mask < o.seen_mask;
+        if (seen_mask != o.seen_mask) return seen_mask < o.seen_mask;
+        return seen_high < o.seen_high;
     }
 
     void hash_into(uint64_t& h1, uint64_t& h2) const noexcept {
@@ -897,16 +943,21 @@ struct Frame {
                          (static_cast<uint64_t>(aux0) << 16) |
                          (static_cast<uint64_t>(aux1) << 24) |
                          (static_cast<uint64_t>(schema_id) << 32);
-        uint64_t pack1 = static_cast<uint64_t>(count) |
-                         (static_cast<uint64_t>(lo) << 32) |
-                         (static_cast<uint64_t>(hi) << 48);
-        uint64_t pack2 = static_cast<uint64_t>(pos) |
-                         (static_cast<uint64_t>(static_cast<uint16_t>(cur_prop)) << 16);
+        uint64_t pack1 = uint64_t(count) | (uint64_t(seen_high.size()) << 32);
+        uint64_t pack2 = uint64_t(pos) | (uint64_t(uint32_t(cur_prop)) << 32);
+        uint64_t range = uint64_t(lo) | (uint64_t(hi) << 32);
         h1 = fnv1a_u64(fnv1a_u64(fnv1a_u64(fnv1a_u64(h1, pack0), pack1), pack2), seen_mask);
         // Secondary mix with distinct odd multiplier to make collisions negligible (<2^-128)
         h2 = (h2 ^ (pack0 + 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
         h2 = (h2 ^ (pack1 + 0x9e3779b97f4a7c15ULL)) * 0x94d049bb133111ebULL;
-        h2 = (h2 ^ (pack2 ^ seen_mask)) * 0xbf58476d1ce4e5b9ULL;
+        h2 = (h2 ^ pack2) * 0xbf58476d1ce4e5b9ULL;
+        h2 = (h2 ^ seen_mask) * 0x94d049bb133111ebULL;
+        h1 = fnv1a_u64(h1, range);
+        h2 = (h2 ^ range) * 0x94d049bb133111ebULL;
+        for (auto word : seen_high) {
+            h1 = fnv1a_u64(h1, word);
+            h2 = (h2 ^ word) * 0xbf58476d1ce4e5b9ULL;
+        }
     }
 };
 
@@ -920,12 +971,63 @@ struct BranchState {
 // ============================================================================
 // Byte-Level JSON Schema FSM State
 // ============================================================================
+// Formatting belongs to the byte stream, even when a token crosses a
+// quote or a number ends on the first space. Count CRLF as one break.
+struct JsonWhitespace {
+    unsigned length = 0, lines = 0, indent = 0, depth = 0;
+    bool quoted = false, escaped = false, cr = false;
+
+    bool advance(uint8_t c) {
+        if (quoted) {
+            if (!escaped && c == '"') quoted = false;
+            escaped = !escaped && c == '\\';
+        } else if (detail::is_json_ws(c)) {
+            const bool new_line = c == '\r' || (c == '\n' && !cr);
+            if (length == 256) return false;
+            // After a blank line only the next line's indentation may follow.
+            if (lines == 2 && !(cr && c == '\n') && (new_line || indent++ == 8 * depth)) return false;
+            ++length;
+            lines += new_line;
+            cr = c == '\r';
+        } else {
+            restart();
+            quoted = c == '"';
+            if (c == '{' || c == '[') ++depth;
+            if (c == '}' || c == ']') --depth;
+        }
+        return true;
+    }
+
+    void restart() {
+        length = lines = indent = 0;
+        cr = false;
+    }
+
+    // The cache holds a mask starting with a fresh run. Only the leading
+    // whitespace of an allowed token can extend the current run.
+    void filter(std::vector<uint64_t>& bits, const std::vector<std::string>& tokens) const {
+        if (!length) return;
+        for (size_t w = 0; w < bits.size(); ++w) {
+            for (uint64_t set = bits[w]; set; set &= set - 1) {
+                unsigned b = __builtin_ctzll(set);
+                auto run = *this;
+                for (uint8_t c : tokens[64 * w + b]) {
+                    if (!detail::is_json_ws(c)) break;
+                    if (!run.advance(c)) {
+                        bits[w] &= ~(1ULL << b);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+};
+
 class FsmState {
 public:
+    JsonWhitespace whitespace;
     static constexpr size_t  kMaxDepth    = 32;
     static constexpr size_t  kMaxBranches = 64;
-    static constexpr uint8_t kMaxLeadWs   = 8;
-    static constexpr uint8_t kMaxTrailWs  = 2;
 
     static FsmState initial(const CompiledSchema& schema, bool start_in_think = false) {
         FsmState st;
@@ -1066,9 +1168,12 @@ public:
 
         FsmState out;
         if (branches_.empty()) return out;
+        out.whitespace = whitespace;
+        if (!out.whitespace.advance(c)) return out;
 
         std::vector<BranchState> next_branches;
-        next_branches.reserve(branches_.size() + 4);
+        // Most candidate bytes die before producing a branch. Allocate only for survivors.
+        if (branches_.size() > 1) next_branches.reserve(branches_.size() + 4);
         for (const auto& br : branches_) {
             step_branch(schema, br, c, next_branches);
             if (next_branches.size() >= kMaxBranches * 2) break;
@@ -1446,16 +1551,21 @@ private:
         std::vector<BranchState>& out)
     {
         if (br_in.stack.empty()) return;
+        // Reject impossible delimiters before copying the object's field masks.
+        const auto& top = br_in.stack.back();
+        if (top.kind == Frame::kObject && !detail::is_json_ws(c)) {
+            if (top.sub == Frame::kObjAfterKey && c != ':') return;
+            if (top.sub == Frame::kObjAfterValue && c != ',' && c != '}') return;
+            if (top.sub == Frame::kObjAfterComma && c != '"') return;
+            if (top.sub == Frame::kObjFirstOrClose && c != '"' && c != '}') return;
+        }
         BranchState br = br_in;
         Frame& f = br.stack.back();
 
         switch (f.kind) {
             case Frame::kValueStart: {
                 if (detail::is_json_ws(c)) {
-                    if (f.aux1 < kMaxLeadWs) {
-                        ++f.aux1;
-                        out.push_back(std::move(br));
-                    }
+                    out.push_back(std::move(br));
                     return;
                 }
                 uint32_t sid = f.schema_id;
@@ -1464,8 +1574,7 @@ private:
                 return;
             }
             case Frame::kRootDone: {
-                if (detail::is_json_ws(c) && f.aux1 < kMaxTrailWs) {
-                    ++f.aux1;
+                if (detail::is_json_ws(c)) {
                     out.push_back(std::move(br));
                 }
                 return;
@@ -1601,7 +1710,7 @@ private:
                     case Frame::kObjFirstOrClose:
                         if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
                         if (c == '}') {
-                            if ((f.seen_mask & on.required_mask) == on.required_mask) {
+                            if (f.complete(on)) {
                                 finish_top_value(schema, br, false, c, out);
                             }
                             return;
@@ -1611,7 +1720,7 @@ private:
                                 // Must have at least one unseen declared property
                                 bool has_unseen = false;
                                 for (const auto& p : on.props) {
-                                    if (p.bit_index >= 64 || ((f.seen_mask >> p.bit_index) & 1ULL) == 0) {
+                                    if (!f.seen(p.bit_index)) {
                                         has_unseen = true;
                                         break;
                                     }
@@ -1619,7 +1728,7 @@ private:
                                 if (!has_unseen) return;
                                 f.sub = Frame::kObjKeyClosed;
                                 f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
+                                f.hi = static_cast<uint32_t>(on.props.size());
                                 f.pos = 1; // '"' matched escaped_key[0]
                             } else {
                                 f.sub = Frame::kObjKeyOpen;
@@ -1627,7 +1736,7 @@ private:
                                 f.aux1 = 0;               // utf8_rem
                                 f.count = 0;              // hex_acc
                                 f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
+                                f.hi = static_cast<uint32_t>(on.props.size());
                                 f.pos = 0;                // decoded key byte offset
                             }
                             f.cur_prop = -1;
@@ -1640,7 +1749,7 @@ private:
                             if (!on.allow_additional) {
                                 f.sub = Frame::kObjKeyClosed;
                                 f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
+                                f.hi = static_cast<uint32_t>(on.props.size());
                                 f.pos = 1;
                             } else {
                                 f.sub = Frame::kObjKeyOpen;
@@ -1648,7 +1757,7 @@ private:
                                 f.aux1 = 0;
                                 f.count = 0;
                                 f.lo = 0;
-                                f.hi = static_cast<uint16_t>(std::min<size_t>(on.props.size(), 65535));
+                                f.hi = static_cast<uint32_t>(on.props.size());
                                 f.pos = 0;
                             }
                             f.cur_prop = -1;
@@ -1657,19 +1766,19 @@ private:
                         return;
                     case Frame::kObjKeyClosed: {
                         // Narrow sorted escaped_key range [lo, hi) at byte `pos`, keeping only unseen props
-                        uint16_t nlo = f.lo, nhi = f.hi;
+                        uint32_t nlo = f.lo, nhi = f.hi;
                         while (nlo < nhi &&
                                (on.props[nlo].escaped_key.size() <= f.pos ||
                                 static_cast<uint8_t>(on.props[nlo].escaped_key[f.pos]) < c)) {
                             ++nlo;
                         }
-                        uint16_t nend = nlo;
+                        uint32_t nend = nlo;
                         bool any_unseen = false;
                         while (nend < nhi &&
                                on.props[nend].escaped_key.size() > f.pos &&
                                static_cast<uint8_t>(on.props[nend].escaped_key[f.pos]) == c) {
                             const auto& p = on.props[nend];
-                            if (p.bit_index >= 64 || ((f.seen_mask >> p.bit_index) & 1ULL) == 0) {
+                            if (!f.seen(p.bit_index)) {
                                 any_unseen = true;
                             }
                             ++nend;
@@ -1681,9 +1790,8 @@ private:
                         if (on.props[nlo].escaped_key.size() == f.pos) {
                             // Exact complete key matched (closing '"' consumed)!
                             const auto& p = on.props[nlo];
-                            if (p.bit_index < 64 && ((f.seen_mask >> p.bit_index) & 1ULL) != 0) return;
-                            if (p.bit_index < 64) f.seen_mask |= (1ULL << p.bit_index);
-                            f.cur_prop = static_cast<int16_t>(nlo);
+                            if (!f.mark(p.bit_index)) return;
+                            f.cur_prop = static_cast<int32_t>(nlo);
                             f.sub = Frame::kObjAfterKey;
                             f.lo = 0; f.hi = 0; f.pos = 0;
                         }
@@ -1708,18 +1816,18 @@ private:
                                 f.cur_prop = -1;
                             }
                         } else if (prev == Frame::kStrHex3 && f.count >= 0xd800 && f.count <= 0xdbff) {
-                            f.cur_prop = static_cast<int16_t>(f.count - 0xd800);
+                            f.cur_prop = static_cast<int32_t>(f.count - 0xd800);
                             dec.clear();
                         }
                         for (unsigned char dc : dec) {
                             if (f.lo < f.hi) {
-                                uint16_t nlo = f.lo, nhi = f.hi;
+                                uint32_t nlo = f.lo, nhi = f.hi;
                                 while (nlo < nhi &&
                                        (on.props[nlo].name.size() <= f.pos ||
                                         static_cast<uint8_t>(on.props[nlo].name[f.pos]) < dc)) {
                                     ++nlo;
                                 }
-                                uint16_t nend = nlo;
+                                uint32_t nend = nlo;
                                 while (nend < nhi &&
                                        on.props[nend].name.size() > f.pos &&
                                        static_cast<uint8_t>(on.props[nend].name[f.pos]) == dc) {
@@ -1728,15 +1836,14 @@ private:
                                 f.lo = nlo;
                                 f.hi = nend;
                             }
-                            if (f.pos < 65535) ++f.pos;
+                            ++f.pos;
                         }
                         if (r == 2) {
                             // Closing '"' of open key
                             f.cur_prop = -1;
                             if (f.lo < f.hi && on.props[f.lo].name.size() == f.pos) {
-                                f.cur_prop = static_cast<int16_t>(f.lo);
-                                uint8_t bi = on.props[f.lo].bit_index;
-                                if (bi < 64) f.seen_mask |= (1ULL << bi);
+                                if (!f.mark(on.props[f.lo].bit_index)) return;
+                                f.cur_prop = static_cast<int32_t>(f.lo);
                             }
                             f.sub = Frame::kObjAfterKey;
                             f.aux0 = 0; f.aux1 = 0; f.count = 0; f.lo = 0; f.hi = 0; f.pos = 0;
@@ -1764,7 +1871,7 @@ private:
                     case Frame::kObjAfterValue:
                         if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
                         if (c == '}') {
-                            if ((f.seen_mask & on.required_mask) == on.required_mask) {
+                            if (f.complete(on)) {
                                 finish_top_value(schema, br, false, c, out);
                             }
                             return;
@@ -1773,7 +1880,7 @@ private:
                             if (!on.allow_additional) {
                                 bool has_unseen = false;
                                 for (const auto& p : on.props) {
-                                    if (p.bit_index >= 64 || ((f.seen_mask >> p.bit_index) & 1ULL) == 0) {
+                                    if (!f.seen(p.bit_index)) {
                                         has_unseen = true;
                                         break;
                                     }
@@ -2028,7 +2135,13 @@ public:
         const BitmaskCacheKey key{schema_->schema_id(), h1, h2};
 
         std::shared_ptr<const std::vector<uint64_t>> cached;
-        if (cache_.get(key, cached)) return cached;
+        auto filtered = [&](std::shared_ptr<const std::vector<uint64_t>> raw) {
+            if (!state_.whitespace.length) return raw;
+            auto copy = std::make_shared<std::vector<uint64_t>>(*raw);
+            state_.whitespace.filter(*copy, vocab_.token_bytes);
+            return std::shared_ptr<const std::vector<uint64_t>>(copy);
+        };
+        if (cache_.get(key, cached)) return filtered(cached);
 
         auto bits = std::make_shared<std::vector<uint64_t>>(vocab_.bitset_words, 0ULL);
         if (state_.in_thinking()) {
@@ -2044,11 +2157,13 @@ public:
                     }
                 }
             } else {
+                FsmState start = state_;
+                if (start.whitespace.length) start.whitespace.restart();
                 // First-byte pruning: test each byte 0..255 once, then only walk surviving buckets!
                 for (int b = 0; b < 256; ++b) {
                     const auto& bucket = vocab_.tokens_by_first_byte[b];
                     if (bucket.empty()) continue;
-                    FsmState s1 = state_.advance_byte(*schema_, static_cast<uint8_t>(b));
+                    FsmState s1 = start.advance_byte(*schema_, static_cast<uint8_t>(b));
                     if (s1.is_dead()) continue;
                     for (uint32_t tid : bucket) {
                         const std::string& tb = vocab_.token_bytes[tid];
@@ -2071,7 +2186,7 @@ public:
         }
 
         cache_.put(key, bits);
-        return bits;
+        return filtered(bits);
     }
 
     // Fill caller's flat uint64_t bitset buffer (sized `(vocab_size + 63) / 64`) for C API callback!
