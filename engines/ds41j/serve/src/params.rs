@@ -1327,6 +1327,15 @@ pub fn parse_responses_input_after<'a>(
                 let itype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match itype {
                     "function_call" => {
+                        // A streamed argument fragment is not a call the assistant finished.
+                        // Keep it when the client answered it, or its result would stand alone.
+                        let answered = || items.iter().any(|i| {
+                            (i["type"] == "function_call_output" && i["call_id"] == item["call_id"])
+                                || (i["role"] == "tool" && i["tool_call_id"] == item["call_id"])
+                        });
+                        if item["status"] == "incomplete" && !answered() {
+                            continue;
+                        }
                         let name = obj
                             .get("name")
                             .and_then(|v| v.as_str())

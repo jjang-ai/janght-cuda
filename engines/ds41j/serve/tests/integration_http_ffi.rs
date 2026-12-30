@@ -1370,6 +1370,37 @@ async fn test_streamed_responses_only_replay_closed_calls() {
             assert_eq!(prior.tool_calls[0].arguments, json!({"item":"one"}));
             assert!(matches!(&prior.blocks[0], janght_serve::template::ContentBlock::Text(t)
                 if t == &format!("Saving.\n\n{cut}")), "{prior:?}");
+
+            // Clients can also replay the output items themselves, without a saved ID.
+            let mut input = vec![json!({"role":"user", "content":"Save both."})];
+            input.extend(response["output"].as_array().unwrap().iter().cloned());
+            input.extend(follow["input"].as_array().unwrap().iter().cloned());
+            let replay = json!({"input": &input, "tools": req["tools"]});
+            let (code, _, body) = post_json(&st, "/v1/responses", &replay, "").await;
+            assert_eq!(code, 200, "{body}");
+            let next: Value = serde_json::from_str(&body).unwrap();
+            let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
+            let calls = &stored.clean_messages[1].tool_calls;
+            assert_eq!(calls.len(), 1, "replayed stream={stream}: {calls:?}");
+            assert_eq!(calls[0].arguments, response["output"][2]["arguments"]);
+
+            // Some clients answer the cut-off call with an error. Its result still needs the call.
+            if stream {
+                let cut_id = &response["output"][3]["call_id"];
+                for result in [
+                    json!({"type":"function_call_output", "call_id":cut_id, "output":"Bad arguments."}),
+                    json!({"role":"tool", "tool_call_id":cut_id, "content":"Bad arguments."}),
+                ] {
+                    let mut input = input.clone();
+                    input.push(result);
+                    let replay = json!({"input": &input, "tools": req["tools"]});
+                    let (code, _, body) = post_json(&st, "/v1/responses", &replay, "").await;
+                    assert_eq!(code, 200, "{body}");
+                    let next: Value = serde_json::from_str(&body).unwrap();
+                    let stored = st.response_store.get(next["id"].as_str().unwrap()).unwrap();
+                    assert_eq!(stored.clean_messages[1].tool_calls.len(), 2);
+                }
+            }
         }
     }
     drv.shutdown();
