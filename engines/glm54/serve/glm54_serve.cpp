@@ -3391,8 +3391,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         ++ctx->block_idx;
                     }
                     const std::string stop_reason = did_stop ? "stop_sequence"
-                        : (ctx->n_tools > 0 ? "tool_use"
-                           : (ctx->ended_eos ? "end_turn" : "max_tokens"));
+                        : !ctx->ended_eos ? "max_tokens"
+                        : ctx->n_tools ? "tool_use" : "end_turn";
                     const std::string stop_seq_json = did_stop
                         ? ("\"" + json_escape(ctx->stop_matcher.matched()) + "\"")
                         : "null";
@@ -3432,9 +3432,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 return;
             }
             const char* stop_reason = res.hit_stop ? "stop_sequence"
-                : (!res.tool_calls.empty() ? "tool_use"
-                   : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
-                          ? "max_tokens" : "end_turn"));
+                : (static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos) ? "max_tokens"
+                : !res.tool_calls.empty() ? "tool_use" : "end_turn";
 
             std::ostringstream oss;
             oss << "{\"id\":\"" << mid
@@ -3683,7 +3682,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 }
                 if (fin || did_stop) {
                     const std::string fr = did_stop ? "stop"
-                        : (ctx->n_tools ? "tool_calls" : (glm54::is_eos_token(tid) ? "stop" : "length"));
+                        : !glm54::is_eos_token(tid) ? "length"
+                        : ctx->n_tools ? "tool_calls" : "stop";
                     std::string fin_ev = ctx->is_chat
                         ? ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
                            json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + fr + "\"}]}\n\n")
@@ -3733,8 +3733,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     }
                     oss << "]";
                 }
+                const bool cut = static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos;
                 const char* fr = res.hit_stop ? "stop"
-                    : (!res.tool_calls.empty() ? "tool_calls"
+                    : (!res.tool_calls.empty() && !cut ? "tool_calls"
                        : ((static_cast<int>(res.stats.generated_tokens) >= pr.sp.max_tokens && !res.ended_with_eos)
                               ? "length" : "stop"));
                 oss << "},\"finish_reason\":\"" << fr << "\"}],\"usage\":" << chat_usage(res.stats) << "}";

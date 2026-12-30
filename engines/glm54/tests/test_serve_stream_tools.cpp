@@ -139,6 +139,25 @@ int main() {
     const std::string plain = post("/v1/chat/completions", "{" + ask);
     CHECK(joined(plain, "arguments") == args + args && has(plain, "\"finish_reason\":\"tool_calls\""), "plain reply changed");
 
+    // The second call runs out of tokens inside its argument. Keep the first call.
+    const std::string partial = "<tool_call>read<arg_key>path</arg_key><arg_value>second";
+    for (const std::string start : {"{", R"({"stream":true,)"}) {
+        for (bool cut : {true, false}) {
+            reply("Checking." + call + partial + "</arg_value></tool_call>");
+            const auto limit = cut ? tok.encode("Checking." + call + partial).size() : g_reply.size();
+            const auto req = start + R"("enable_thinking":false,"max_tokens":)" + std::to_string(limit) + ",";
+            out = post("/v1/chat/completions", req + list + ask);
+            CHECK(joined(out, "finish_reason") == (cut ? "length" : "tool_calls"), "wrong chat reason at limit");
+            if (cut) CHECK(joined(out, "arguments") == args && joined(out, "content") == "Checking." + partial,
+                           "chat changed the first call or lost the unfinished one");
+            out = post("/v1/messages", req + R"("tools":[{"name":"read","input_schema":{"type":"object"}}],)" + ask);
+            CHECK(joined(out, "stop_reason") == (cut ? "max_tokens" : "tool_use"), "wrong Messages reason at limit");
+            if (cut) CHECK(joined(out, "name") == "read" && joined(out, "text") == "Checking." + partial &&
+                           (has(out, "\"input\":" + args) || joined(out, "partial_json") == args),
+                           "Messages changed the first call or lost the unfinished one");
+        }
+    }
+
     reply("</think>if a < b: <tool> <tool_call"); // looks like a call but is not
     out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "content") == "if a < b: <tool> <tool_call" && has(out, "\"finish_reason\":\"stop\""), "text lost: %s", joined(out, "content").c_str());
