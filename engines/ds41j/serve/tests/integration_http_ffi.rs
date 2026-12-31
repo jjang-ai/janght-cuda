@@ -1375,6 +1375,45 @@ async fn test_streamed_responses_only_replay_closed_calls() {
     drv.shutdown();
 }
 
+fn response_events(body: &str) -> Vec<Value> {
+    let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: "))
+        .map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(events[0]["type"], "response.created");
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i, "{event}");
+    }
+    events
+}
+
+#[tokio::test]
+async fn test_responses_number_each_stream_from_zero() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(tok.encode_literal("The answer is four."), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), tok, false, false, None, None);
+    let req = json!({"input":"Two plus two?", "stream":true, "reasoning":{"effort":"none"}});
+    let send = || post_json(&st, "/v1/responses", &req, "");
+    let (first, second) = tokio::join!(send(), send());
+    for (code, _, body) in [first, second] {
+        assert_eq!(code, 200);
+        let events = response_events(&body);
+        assert!(events.iter().any(|e| e["type"] == "response.output_text.delta"));
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "response.completed");
+        assert!(last["response"].get("sequence_number").is_none());
+    }
+
+    {
+        let mut g = backend.inner.lock().unwrap();
+        g.steps = 0;
+        g.step_error_after = Some(5);
+    }
+    let (code, _, body) = send().await;
+    assert_eq!(code, 200);
+    assert!(response_events(&body).last().unwrap()["error"].is_object());
+    drv.shutdown();
+}
+
 #[tokio::test]
 async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
     let tok = ModelTokenizer::builtin_fallback();
@@ -1413,16 +1452,12 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
             .map(|v| v["item"].clone())
             .collect()
     };
-    let last = |sse: &str| -> Value {
-        serde_json::from_str(sse.lines().rev().find_map(|l| l.strip_prefix("data: ")).unwrap()).unwrap()
-    };
-
     let sse = run(true).await;
     let items = items_done(&sse);
     assert_eq!(items.len(), 2);
     assert_eq!((&items[0]["status"], &items[0]["arguments"]), (&json!("completed"), &json!("{\"path\":\"/tmp/a\"}")));
     assert_eq!((&items[1]["status"], &items[1]["arguments"]), (&json!("incomplete"), &json!("{\"path\":\"/tmp")));
-    let fin = last(&sse);
+    let fin = response_events(&sse).pop().unwrap();
     assert_eq!(fin["type"], "response.incomplete");
     assert_eq!(fin["response"]["incomplete_details"]["reason"], "max_output_tokens");
     assert_eq!(fin["response"]["output"], json!(items));
@@ -1435,7 +1470,7 @@ async fn test_responses_marks_a_cut_off_call_or_message_incomplete() {
             g.end_with_eos = eos;
         }
         let whole: Value = serde_json::from_str(&run(false).await).unwrap();
-        let streamed = last(&run(true).await)["response"].clone();
+        let streamed = response_events(&run(true).await).pop().unwrap()["response"].clone();
         for r in [whole, streamed] {
             assert_eq!(r["status"], status);
             assert_eq!(r["output"][0]["status"], status, "{r}");
@@ -1462,8 +1497,7 @@ async fn test_streamed_messages_around_a_tool_call_have_distinct_ids() {
     });
     let (code, _, body) = post_json(&st, "/v1/responses", &req, "").await;
     assert_eq!(code, 200, "{body}");
-    let events: Vec<Value> = body.lines().filter_map(|l| l.strip_prefix("data: "))
-        .map(|s| serde_json::from_str(s).unwrap()).collect();
+    let events = response_events(&body);
     let response = &events.last().unwrap()["response"];
     let output = &response["output"];
     assert_eq!(output[1]["content"][0]["text"], "Looking it up.");

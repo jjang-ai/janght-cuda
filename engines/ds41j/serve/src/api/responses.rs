@@ -558,6 +558,13 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         return;
     }
 
+    let mut sequence_number = 0u64;
+    let mut event_frame = |name: &str, mut payload: Value| {
+        payload["sequence_number"] = json!(sequence_number);
+        sequence_number += 1;
+        format!("event: {name}\ndata: {payload}\n\n")
+    };
+
     let base_resp = json!({
         "id": resp_id,
         "object": "response",
@@ -567,10 +574,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         "output": [],
     });
     for ev_name in ["response.created", "response.in_progress"] {
-        let frame = format!(
-            "event: {ev_name}\ndata: {}\n\n",
-            json!({"type": ev_name, "response": base_resp})
-        );
+        let frame = event_frame(ev_name, json!({"type": ev_name, "response": base_resp}));
         if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
             state.driver.cancel(req_id);
             return;
@@ -612,7 +616,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             if $name.ends_with(".delta") {
                 sse_pacer.pace_before_delta(state.driver.active_prefills()).await;
             }
-            let frame = format!("event: {}\ndata: {}\n\n", $name, $payload);
+            let frame = event_frame($name, $payload);
             if req.write_sse_frame(stream, frame.as_bytes(), false).await.is_err() {
                 state.driver.cancel(req_id);
                 return;
@@ -957,8 +961,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         let payload = json!({
             "error": { "type": "server_error", "code": err.sse_code(), "message": err.message() }
         });
-        let _ = req.write_sse_frame(stream, format!("event: error\ndata: {payload}\n\n").as_bytes(), true)
-            .await;
+        let frame = event_frame("error", payload);
+        let _ = req.write_sse_frame(stream, frame.as_bytes(), true).await;
         return;
     }
 
@@ -1066,9 +1070,6 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             approx_bytes,
         });
     }
-    let frame = format!(
-        "event: {final_ev_name}\ndata: {}\n\n",
-        json!({"type": final_ev_name, "response": final_resp})
-    );
+    let frame = event_frame(final_ev_name, json!({"type": final_ev_name, "response": final_resp}));
     let _ = req.write_sse_frame(stream, frame.as_bytes(), true).await;
 }
