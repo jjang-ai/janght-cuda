@@ -2713,6 +2713,11 @@ static std::string build_responses_json(
     return oss.str();
 }
 
+static std::string text_usage(size_t prompt, size_t generated) {
+    return "{\"prompt_tokens\":" + std::to_string(prompt) + ",\"completion_tokens\":" + std::to_string(generated) +
+           ",\"total_tokens\":" + std::to_string(prompt + generated) + "}";
+}
+
 static std::string chat_usage(const glm54_gen_stats_t& st) {
     std::ostringstream oss;
     oss << "{\"prompt_tokens\":" << st.prompt_tokens << ",\"completion_tokens\":" << st.generated_tokens
@@ -3524,17 +3529,22 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
         }
 
         const std::string cid = make_unique_id("chatcmpl-glm54-");
+        auto usage_event = [&](const std::string& usage) {
+            const char* object = is_chat ? "chat.completion.chunk" : "text_completion";
+            return "data: {\"id\":\"" + cid + "\",\"object\":\"" + object + "\",\"model\":\"" +
+                   json_escape(model_name) + "\",\"choices\":[],\"usage\":" + usage + "}\n\ndata: [DONE]\n\n";
+        };
         // A zero-token text request only needs the tokenizer.
         if (pr.sp.max_tokens == 0) {
-            const auto count = std::to_string(prompt_ids.size());
+            const auto usage = text_usage(prompt_ids.size(), 0);
             const auto text = pr.echo ? json_escape(pr.prompt) : "";
             const std::string reply = "{\"id\":\"" + cid + "\",\"object\":\"text_completion\",\"model\":\"" +
                 json_escape(model_name) + "\",\"choices\":[{\"index\":0,\"text\":\"" + text +
-                "\",\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":" + count +
-                ",\"completion_tokens\":0,\"total_tokens\":" + count + "}}";
+                "\",\"finish_reason\":\"length\"}]" + (pr.stream && pr.include_usage ? "}" : ",\"usage\":" + usage + "}");
             if (pr.stream) {
+                const auto tail = pr.include_usage ? usage_event(usage) : "data: [DONE]\n\n";
                 SseTokenPacer pacer(cfd);
-                if (pacer.send_immediate(shdr) && pacer.send_event("data: " + reply + "\n\ndata: [DONE]\n\n", true))
+                if (pacer.send_immediate(shdr) && pacer.send_event("data: " + reply + "\n\n" + tail, true))
                     pacer.finish();
             } else send_json(cfd, 200, "OK", reply);
             ::close(cfd);
@@ -3690,7 +3700,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                         : ("data: {\"id\":\"" + ctx->cid + "\",\"object\":\"text_completion\",\"model\":\"" +
                            json_escape(ctx->model) + "\",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":\"" + fr + "\"}]}\n\n");
                     // The engine fills in the counts after the last callback.
-                    if (!ctx->is_chat || !ctx->req->include_usage) fin_ev += "data: [DONE]\n\n";
+                    if (!ctx->req->include_usage) fin_ev += "data: [DONE]\n\n";
                     if (!ctx->pacer->send_event(fin_ev, true)) { ctx->client_gone = true; return 1; }
                     if (did_stop) return 1;
                 }
@@ -3705,10 +3715,9 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 const std::string ev = rc == kShuttingDown ? "event: error\ndata: " + error + "\n\n"
                                                            : "data: " + error + "\n\ndata: [DONE]\n\n";
                 pacer.send_event(ev, true);
-            } else if (!sctx.client_gone && is_chat && pr.include_usage) {
-                const std::string ev = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                    json_escape(model_name) + "\",\"choices\":[],\"usage\":" + chat_usage(st) + "}\n\ndata: [DONE]\n\n";
-                pacer.send_event(ev, true);
+            } else if (!sctx.client_gone && pr.include_usage) {
+                const auto usage = is_chat ? chat_usage(st) : text_usage(st.prompt_tokens, st.generated_tokens);
+                pacer.send_event(usage_event(usage), true);
             }
             pacer.finish();
         } else {
@@ -3746,9 +3755,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                            ? "length" : "stop");
                 oss << "{\"id\":\"" << cid << "\",\"object\":\"text_completion\",\"model\":\"" << json_escape(model_name)
                     << "\",\"choices\":[{\"index\":0,\"text\":\"" << (pr.echo ? json_escape(pr.prompt) : "") << json_escape(res.content)
-                    << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":{\"prompt_tokens\":" << res.stats.prompt_tokens
-                    << ",\"completion_tokens\":" << res.stats.generated_tokens
-                    << ",\"total_tokens\":" << (res.stats.prompt_tokens + res.stats.generated_tokens) << "}}";
+                    << "\",\"finish_reason\":\"" << fr << "\"}],\"usage\":"
+                    << text_usage(res.stats.prompt_tokens, res.stats.generated_tokens) << "}";
                 send_json(cfd, 200, "OK", oss.str(), res.line_sent);
             }
         }

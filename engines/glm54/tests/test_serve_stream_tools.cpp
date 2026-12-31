@@ -235,6 +235,31 @@ int main() {
         CHECK(!has(out, R"("usage":)") && has(out, "data: [DONE]"), "unrequested chat usage");
     }
 
+    // Text completions use the same counts as a whole reply, after the final choice.
+    reply("yesENDmore");
+    const std::string text_req = R"("prompt":"Say yes"})";
+    for (const std::string extra : {"", R"("max_tokens":2,)", R"("stop":"END",)", R"("echo":true,"max_tokens":0,)"}) {
+        const auto whole = post("/v1/completions", "{" + extra + text_req);
+        const auto usage = whole.substr(whole.find(R"("usage":)"));
+        out = post("/v1/completions", R"({"stream":true,"stream_options":{"include_usage":true},)" + extra + text_req);
+        const auto start = out.find(R"(data: {"id":")");
+        const auto end = out.find(R"("choices":)", start);
+        CHECK(start != std::string::npos && end != std::string::npos, "missing text choice");
+        if (start == std::string::npos || end == std::string::npos) continue;
+        const auto pos = out.find(out.substr(start, end - start) + R"("choices":[],)" + usage + "\n\ndata: [DONE]\n\n");
+        CHECK(pos != std::string::npos && out.find(R"("finish_reason":")") < pos &&
+              out.find(R"("usage":)") == out.rfind(R"("usage":)") && out.find("data: [DONE]") > pos,
+              "missing, repeated or misplaced text usage for %s", extra.c_str());
+        CHECK(joined(out, "text") == joined(whole, "text") && joined(out, "finish_reason") == joined(whole, "finish_reason"),
+              "text or finish reason changed for %s", extra.c_str());
+    }
+    for (const std::string opt : {"", R"("stream_options":{"include_usage":false},)"}) {
+        out = post("/v1/completions", R"({"stream":true,)" + opt + text_req);
+        CHECK(!has(out, R"("usage":)") && has(out, "data: [DONE]"), "unrequested text usage");
+        out = post("/v1/completions", R"({"stream":true,"max_tokens":0,)" + opt + text_req);
+        CHECK(has(out, R"("finish_reason":"length"}],"usage":)") && !has(out, R"("choices":[])"), "zero-token default changed");
+    }
+
     reply("abcdef", false);
     for (const char* b : {R"({"stream":true,"prompt":"a","max_tokens":3})", R"({"stream":true,"max_tokens":3,"messages":[{"role":"user","content":"a"}]})"}) {
         out = post(has(b, "prompt") ? "/v1/completions" : "/v1/chat/completions", b);
