@@ -2970,15 +2970,30 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             SseTokenPacer pacer(cfd);
             if (!pacer.send_immediate(shdr)) { ::close(cfd); return; }
 
+            // A single write can carry several events. Number each one as it is built.
+            struct ResponseEvents {
+                size_t next = 0;
+
+                std::string frame(const std::string& type, const std::string& object) {
+                    std::string out = "event: " + type + "\ndata: {\"sequence_number\":" + std::to_string(next++) + ",";
+                    out.append(object, 1); // the opening brace is already in out
+                    out += "\n\n";
+                    return out;
+                }
+
+                std::string response(const std::string& kind, const std::string& fields) {
+                    const std::string type = "response." + kind;
+                    return frame(type, "{\"type\":\"" + type + "\"," + fields + "}");
+                }
+            } events;
             std::string created_resp = build_responses_json(
                 rid, created_at, eff_model, rr.instructions, rr.previous_response_id, rr.output_limit,
                 "in_progress", "", "", {}, glm54_gen_stats_t{});
-            std::string init_evs =
-                "event: response.created\ndata: {\"type\":\"response.created\",\"response\":" + created_resp + "}\n\n";
-            if (!pacer.send_immediate(init_evs)) { ::close(cfd); return; }
+            if (!pacer.send_immediate(events.response("created", "\"response\":" + created_resp))) { ::close(cfd); return; }
 
             ActivePrefillGuard prefill_guard(g_active_prefills);
             struct RespStreamCtx {
+                ResponseEvents& events;
                 SseTokenPacer* pacer;
                 ActivePrefillGuard* guard;
                 const HfBpeTokenizer* tok;
@@ -3005,6 +3020,11 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 // Place of the message in the finished response: behind the reasoning, if there was any.
                 std::string msg_index() const { return full_reasoning.empty() ? "0" : "1"; }
+                std::string text_delta(const std::string& text) {
+                    return events.response("output_text.delta", "\"item_id\":\"msg_" + json_escape(rid) +
+                        "\",\"output_index\":" + msg_index() + ",\"content_index\":0,\"delta\":\"" + json_escape(text) + "\"");
+                }
+
                 // The reasoning is over: report it as an item and open the message.
                 bool open_message() {
                     if (opened) return true;
@@ -3012,19 +3032,19 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     std::string ev;
                     if (!full_reasoning.empty()) {
                         const std::string item = "\"output_index\":0,\"item\":{\"id\":\"rs_" + json_escape(rid) + "\",\"type\":\"reasoning\",\"summary\":[";
-                        ev = "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + item + "]}}\n\n"
-                             "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + item +
-                             "{\"type\":\"summary_text\",\"text\":\"" + json_escape(full_reasoning) + "\"}]}}\n\n";
+                        ev = events.response("output_item.added", item + "]}");
+                        ev += events.response("output_item.done", item +
+                            "{\"type\":\"summary_text\",\"text\":\"" + json_escape(full_reasoning) + "\"}]}");
                     }
-                    ev += "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":" + msg_index() +
-                          ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
-                          "\"role\":\"assistant\",\"content\":[]}}\n\n" +
-                          "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_" +
-                          json_escape(rid) + "\",\"output_index\":" + msg_index() + ",\"content_index\":0,\"part\":{\"type\":\"output_text\","
-                          "\"text\":\"\",\"annotations\":[]}}\n\n";
+                    ev += events.response("output_item.added", "\"output_index\":" + msg_index() +
+                        ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"in_progress\","
+                        "\"role\":\"assistant\",\"content\":[]}");
+                    ev += events.response("content_part.added", "\"item_id\":\"msg_" + json_escape(rid) +
+                        "\",\"output_index\":" + msg_index() + ",\"content_index\":0,\"part\":{\"type\":\"output_text\","
+                        "\"text\":\"\",\"annotations\":[]}");
                     return pacer->send_event(ev, false);
                 }
-            } sctx{&pacer, &prefill_guard, &tok, rid, rr.base, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}, rr.base.text_only};
+            } sctx{events, &pacer, &prefill_guard, &tok, rid, rr.base, rr.base.enable_thinking, false, false, {}, {}, {}, {}, {}, {}, rr.base.text_only};
             sctx.stop_matcher.reset(rr.base.stop_sequences);
 
             auto cb = [](int32_t tid, int fin, void* u) -> int {
@@ -3059,9 +3079,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
 
                 if (!r_part.empty()) {
                     ctx->full_reasoning += r_part;
-                    std::string ev = "event: response.reasoning_summary_text.delta\ndata: {\"type\":"
-                                     "\"response.reasoning_summary_text.delta\",\"delta\":\"" +
-                                     json_escape(r_part) + "\"}\n\n";
+                    std::string ev = ctx->events.response("reasoning_summary_text.delta", "\"delta\":\"" + json_escape(r_part) + "\"");
                     if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                 }
 
@@ -3070,10 +3088,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     emit_c = ctx->answer_text(emit_c, fin != 0 || ctx->stop_matcher.hit());
                     if (!emit_c.empty()) {
                         if (!ctx->open_message()) { ctx->client_gone = true; return 1; }
-                        std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
-                                         "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(ctx->rid) + "\",\"output_index\":" + ctx->msg_index() + ",\"content_index\":0,\"delta\":\"" +
-                                         json_escape(emit_c) + "\"}\n\n";
+                        std::string ev = ctx->text_delta(emit_c);
                         if (!ctx->pacer->send_event(ev, false)) { ctx->client_gone = true; return 1; }
                     }
                     if (ctx->stop_matcher.hit()) return 1;
@@ -3086,8 +3101,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
             const int rc = invoke_engine_generate(eng, prompt_ids.data(), prompt_ids.size(), &rr.base.sp,
                                                   cb, &sctx, mask_cb, fsm_session.get(), &st, pacer.client());
             if (rc < 0 && !sctx.client_gone) {
-                std::string err_ev = "event: error\ndata: " + engine_error_json(rc, prompt_ids.size(), rr.base.sp.max_tokens) + "\n\n";
-                pacer.send_event(err_ev, true);
+                const auto error = engine_error_json(rc, prompt_ids.size(), rr.base.sp.max_tokens);
+                pacer.send_event(events.frame("error", error), true);
                 pacer.finish();
                 ::close(cfd);
                 return;
@@ -3097,11 +3112,7 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     std::string tail = sctx.answer_text(sctx.stop_matcher.push("", true), true);
                     if (!tail.empty()) {
                         sctx.open_message();
-                        std::string ev = "event: response.output_text.delta\ndata: {\"type\":"
-                                         "\"response.output_text.delta\",\"item_id\":\"msg_" +
-                                         json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"delta\":\"" +
-                                         json_escape(tail) + "\"}\n\n";
-                        pacer.send_event(ev, false);
+                        pacer.send_event(sctx.text_delta(tail), false);
                     }
                 }
                 std::string dummy_r, clean_content;
@@ -3127,30 +3138,25 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                 }
 
                 sctx.open_message();
-                std::string done_evs =
-                    "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_" +
+                std::string done_evs = events.response("output_text.done", "\"item_id\":\"msg_" +
                     json_escape(rid) + "\",\"output_index\":" + sctx.msg_index() + ",\"content_index\":0,\"text\":\"" +
-                    json_escape(clean_content) + "\"}\n\n" +
-                    "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" + sctx.msg_index() +
+                    json_escape(clean_content) + "\"");
+                done_evs += events.response("output_item.done", "\"output_index\":" + sctx.msg_index() +
                     ",\"item\":{\"id\":\"msg_" + json_escape(rid) + "\",\"type\":\"message\",\"status\":\"" + status +
                     "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" +
-                    json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n";
+                    json_escape(clean_content) + "\",\"annotations\":[]}]}");
                 for (size_t k = 0; k < tcs.size(); ++k) {
                     const std::string idx = "\"output_index\":" + std::to_string(k + (sctx.full_reasoning.empty() ? 1 : 2));
                     const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx;
                     const std::string args = json_escape(tcs[k].second);
-                    done_evs +=
-                        "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + idx +
-                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, "") + "}\n\n" +
-                        "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\"," +
-                        at + ",\"delta\":\"" + args + "\"}\n\n" +
-                        "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\"," +
-                        at + ",\"arguments\":\"" + args + "\"}\n\n" +
-                        "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\"," + idx +
-                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, tcs[k].second) + "}\n\n";
+                    done_evs += events.response("output_item.added", idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, ""));
+                    done_evs += events.response("function_call_arguments.delta", at + ",\"delta\":\"" + args + "\"");
+                    done_evs += events.response("function_call_arguments.done", at + ",\"arguments\":\"" + args + "\"");
+                    done_evs += events.response("output_item.done", idx +
+                        ",\"item\":" + function_call_item(rid, k, tcs[k].first, tcs[k].second));
                 }
-                done_evs +=
-                    "event: response." + status + "\ndata: {\"type\":\"response." + status + "\",\"response\":" + final_json + "}\n\n";
+                done_evs += events.response(status, "\"response\":" + final_json);
                 pacer.send_event(done_evs, true);
             }
             pacer.finish();

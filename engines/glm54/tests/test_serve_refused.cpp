@@ -85,6 +85,27 @@ static void load_tokenizer() {
     }
     return out;
 }
+// One write can contain several events. Count the JSON objects in wire order.
+static void check_sequence(const std::string& out, const std::string& terminal) {
+    using namespace glm54::json_fsm::detail;
+    size_t next = 0;
+    std::istringstream lines(out);
+    std::string line, last;
+    while (std::getline(lines, line)) {
+        if (line.compare(0, 7, "event: ") != 0) continue;
+        last = line.substr(7);
+        if (!next) CHECK(last == "response.created", "first event: %s", last.c_str());
+        JsonValue event;
+        CHECK(std::getline(lines, line) && line.compare(0, 6, "data: ") == 0 &&
+              JsonParser(line.substr(6)).parse(event), "bad event: %s", last.c_str());
+        const auto* number = event.find("sequence_number");
+        CHECK(number && number->kind == JsonValue::kNumber && number->sval == std::to_string(next),
+              "%s expected sequence number %zu", last.c_str(), next);
+        ++next;
+    }
+    CHECK(next >= 2 && last == terminal, "expected last event %s, got %s", terminal.c_str(), last.c_str());
+}
+
 int main() {
     load_tokenizer();
     reply("ok");
@@ -105,9 +126,23 @@ int main() {
             CHECK(has(r, "200 OK") && has(tok.decode(g_prompt), "<|user|>go"), "lost user message on %s", path.c_str());
         }
     }
+    const std::string responses = "/v1/responses";
+    const std::string start = R"({"stream":true,"input":"hi")";
+    check_sequence(post(responses, start + "}"), "response.completed");
+    check_sequence(post(responses, start + R"(,"max_output_tokens":1})"), "response.incomplete");
+    CHECK(!has(post(responses, R"({"input":"hi"})"), "sequence_number"), "number on a whole response");
+    reply("plan</think>Checking.<tool_call>read</tool_call><tool_call>list</tool_call>");
+    const auto tools = post(responses, start + R"(,"enable_thinking":true,"tools":[
+        {"type":"function","name":"read"},{"type":"function","name":"list"}]})");
+    CHECK(has(tools, "event: response.reasoning_summary_text.delta") &&
+          has(tools, "event: response.function_call_arguments.done"), "missing reasoning or call");
+    check_sequence(tools, "response.completed");
+    reply("ok");
+
     const std::string msg = R"("max_tokens":2147483647,"enable_thinking":false,"messages":[{"role":"user","content":"hi"}])";
     for (int rc : {-2, -1}) {
         g_rc = rc;
+        check_sequence(post(responses, start + "}"), "error");
         std::string r = post("/v1/chat/completions", "{" + msg + "}");
         CHECK(has(r, rc == -2 ? "HTTP/1.1 400" : "HTTP/1.1 500") && has(r, "\"error\""), "rc=%d: %s", rc, r.c_str());
         r = post("/v1/chat/completions", "{\"stream\":true," + msg + "}");
@@ -145,6 +180,7 @@ int main() {
             g_term_at = static_cast<int>(g_reply.size()) - 2;
             const auto out = post(path, body);
             g_stop.store(false);
+            if (stream && path == responses) check_sequence(out, "error");
             CHECK(has(out, R"("error":{)") && has(out, "server_shutdown") &&
                   (stream ? has(out, "event: error\ndata: ") && has(out, R"("O")") : has(out, "HTTP/1.1 503 ")),
                   "%s stream=%d lost shutdown error: %s", path.c_str(), stream, out.c_str());
