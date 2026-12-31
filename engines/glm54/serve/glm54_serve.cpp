@@ -118,13 +118,13 @@ static int invoke_engine_generate(
     Client client_fd,
     int* line_sent = nullptr) // bytes of kHttpVersion sent early. Null for streams, whose headers have already been sent
 {
-    // Remember when shutdown, rather than the token callback, cut off the reply.
+    // Remember when shutdown or a lost client cut off the reply.
     struct Watch {
         glm54_token_cb_t cb;
         void* ctx;
         Client client;
         int* line_sent;
-        bool interrupted = false;
+        int interrupted = 0;
         int probes = 0;
         std::chrono::steady_clock::time_point first{};
 
@@ -159,8 +159,9 @@ static int invoke_engine_generate(
         const int rc = w->cb(tid, fin, w->ctx);
         // A final token or a matched stop sequence already ended the reply.
         if (rc || fin) return rc;
-        w->interrupted = g_stop.load();
-        return w->interrupted || w->gone();
+        if (g_stop.load()) w->interrupted = kShuttingDown;
+        else if (w->gone()) w->interrupted = -1; // Same as losing the client before generation.
+        return w->interrupted != 0;
     };
     auto constrained = g_generate_constrained_hook;
 #ifndef main
@@ -170,7 +171,7 @@ static int invoke_engine_generate(
         ? constrained(eng, prompt_tokens, prompt_len, params, cb, &watch, mask_cb, mask_ctx, out_stats)
         : glm54_engine_generate(eng, prompt_tokens, prompt_len, params, cb, &watch, out_stats);
     // The engine can return success when the callback asked it to stop.
-    return watch.interrupted ? kShuttingDown : rc;
+    return watch.interrupted ? watch.interrupted : rc;
 }
 
 static json_fsm::BitmaskLruCache& default_bitmask_cache() {

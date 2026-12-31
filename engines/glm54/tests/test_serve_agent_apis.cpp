@@ -28,6 +28,7 @@ static std::vector<int32_t> g_reply, g_prompt;
 static glm54_sample_params_t g_sp;
 static int g_rc = 0;
 static int g_generated_steps = 0;
+static int g_cancel_fd = -1;
 static int g_constrained_calls = 0;
 
 // Scripted logit preferences for constrained tests: at step k, prefers these token IDs in order,
@@ -52,6 +53,7 @@ int glm54_engine_generate(glm54_engine_t*, const int32_t* p, size_t n, const glm
     for (int32_t t : g_reply) {
         ++gen;
         ++g_generated_steps;
+        if (gen == 2 && g_cancel_fd >= 0) ::shutdown(g_cancel_fd, SHUT_RDWR);
         const bool fin = glm54::is_eos_token(t) || gen >= sp->max_tokens;
         if (cb(t, fin ? 1 : 0, u) || fin) break;
     }
@@ -185,9 +187,10 @@ static void set_reply(const std::string& s, bool eos = true) {
     if (eos) g_reply.push_back(glm54::kEosTokenIds[0]);
 }
 
-static std::string http_req(const std::string& method, const std::string& path, const std::string& body = "") {
+static std::string http_req(const std::string& method, const std::string& path, const std::string& body = "", bool cancel = false) {
     int sv[2];
     ::socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+    if (cancel) g_cancel_fd = sv[1];
     std::thread th([&] { handle_client(sv[0], nullptr, tok, eng_mu, "glm54-test"); });
     std::string r = method + " " + path + " HTTP/1.1\r\n";
     if (!body.empty() || method == "POST") {
@@ -201,6 +204,7 @@ static std::string http_req(const std::string& method, const std::string& path, 
         out.append(buf, static_cast<size_t>(n));
     }
     th.join();
+    g_cancel_fd = -1;
     ::close(sv[1]);
     return out;
 }
@@ -789,6 +793,27 @@ static void test_json_schema_fsm_exhaustive() {
 // ============================================================================
 // TEST 3: Stateful /v1/responses + Bounded ResponseStore LRU
 // ============================================================================
+static void test_cancelled_responses() {
+    for (bool stream : {false, true}) {
+        default_response_store().clear();
+        set_reply("Saved.");
+        const auto first = http_body(http_req("POST", "/v1/responses", R"({"input":"Remember this."})"));
+        const auto id = extract_jstr_field(first, "id");
+        for (size_t i = 1; i < ResponseStore::kDefaultMaxEntries; ++i)
+            http_req("POST", "/v1/responses", R"({"input":"Hello"})");
+        CHECK(default_response_store().size() == ResponseStore::kDefaultMaxEntries, "store did not fill");
+
+        // While thinking, a stream can see the disconnect before writing a delta.
+        set_reply("checking the answer</think>Done.");
+        const std::string body = stream ? R"({"input":"Explain","stream":true,"enable_thinking":true})"
+                                        : R"({"input":"Explain"})";
+        http_req("POST", "/v1/responses", body, true);
+        CHECK(g_generated_steps == 2, "did not cancel during generation");
+        CHECK(http_body(http_req("GET", "/v1/responses/" + id)) == first,
+              "cancelled reply evicted the oldest chat (stream=%d)", stream);
+    }
+}
+
 static void test_stateful_responses_api() {
     std::printf("[Test 3] Stateful /v1/responses & ResponseStore LRU...\n");
     default_response_store().clear();
@@ -1173,6 +1198,7 @@ int main() {
     test_special_token_trie();
     test_bpe_long_chunk();
     test_json_schema_fsm_exhaustive();
+    test_cancelled_responses();
     test_stateful_responses_api();
     test_anthropic_messages_and_stop_sequences();
     test_smooth_sse_pacer();
