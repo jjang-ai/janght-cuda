@@ -376,6 +376,28 @@ int main() {
         {"type":"function_call_output","call_id":"c1","output":"AAA"},{"type":"function_call_output","call_id":"c2","output":"BBB"}]})", "/v1/responses");
     CHECK(has(p, "<|user|>go" + turn + "<|assistant|>"), "responses history was: %s", p.c_str());
 
+    // A client can replay a cut second call with only the first result.
+    for (const char* stream : {"false", "true"}) {
+        const std::string start = std::string(R"({"stream":)") + stream + R"(,"input":[
+            {"role":"user","content":"Check stock and price."},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]},
+            {"type":"function_call","call_id":"s","name":"stock","arguments":"{\"item\":\"lamp\"}","status":"completed"},)";
+        const std::string first = R"({"type":"function_call_output","call_id":"s","output":"In stock"}]})";
+        const std::string error = R"({"type":"function_call_output","call_id":"p","output":"Lookup failed"},)";
+        const std::string price = R"({"type":"function_call","name":"price","call_id":"p","status":"incomplete","arguments":)";
+        const auto control = prompt(start + first, "/v1/responses");
+        CHECK(has(control, "Checking.<tool_call>stock") && has(control, "<tool_response>In stock</tool_response>"),
+              "missing first lookup: %s", control.c_str());
+        for (const char* args : {R"("{\"item\":\"la")", R"("{\"item\":\"lamp\"}")"}) {
+            const auto both = start + price + args + "},";
+            p = prompt(both + first, "/v1/responses");
+            CHECK(p == control, "unanswered cut call (stream %s): %s", stream, p.c_str());
+            p = prompt(both + error + first, "/v1/responses");
+            CHECK(has(p, "<tool_call>price") && has(p, "<tool_response>In stock</tool_response><tool_response>Lookup failed</tool_response>"),
+                  "answered cut call (stream %s): %s", stream, p.c_str());
+        }
+    }
+
     // A nested argument is JSON inside the call. Only its separators get spaces.
     const std::string nested = R"(<tool_call>find<arg_key>filter</arg_key><arg_value>{"tags": ["a,b:c", "雪"], "more": {"ok": true}}</arg_value></tool_call>)";
     p = prompt(R"({"messages":[{"role":"user","content":"go"},{"role":"assistant","content":null,"tool_calls":[

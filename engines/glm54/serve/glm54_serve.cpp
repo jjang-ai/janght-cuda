@@ -1820,6 +1820,25 @@ struct ParsedResponsesReq {
     bool store = true;
 };
 
+// Results can follow several calls. Only look ahead if a call was cut short.
+static std::unordered_set<std::string> response_result_ids(const std::string& body, size_t i) {
+    std::unordered_set<std::string> ids;
+    while (i < body.size()) {
+        skip_ws(body, i);
+        if (i == body.size() || body[i] == ']') break;
+        if (body[i] == ',') { ++i; continue; }
+        const size_t start = i;
+        if (!skip_jval(body, i)) break;
+        if (body[start] != '{') continue;
+        json_fsm::detail::JsonValue item;
+        if (!json_fsm::detail::JsonParser(body.substr(start, i - start)).parse(item)) continue;
+        const auto* type = item.find("type");
+        const auto* id = item.find("call_id");
+        if (type && type->sval == "function_call_output" && id && !id->sval.empty()) ids.insert(id->sval);
+    }
+    return ids;
+}
+
 static ParsedResponsesReq parse_responses_req(const std::string& body) {
     ParsedResponsesReq rr{};
     rr.base.sp = default_sample_params();
@@ -1920,7 +1939,9 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                 std::string s;
                 if (parse_jstr(body, i, s)) rr.base.messages.push_back({"user", std::move(s)});
             } else if (i < body.size() && body[i] == '[') {
-                ++i;
+                const size_t input_start = ++i;
+                std::unordered_set<std::string> result_ids;
+                bool checked_results = false;
                 while (i < body.size()) {
                     skip_ws(body, i);
                     if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
@@ -1933,7 +1954,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     if (body[i] != '{') { const size_t at = i; skip_jval(body, i); if (i == at) ++i; continue; }
                     ++i;
                     ChatMsg cm{};
-                    std::string item_type;
+                    std::string item_type, status;
                     std::string fn_output, fn_name, fn_args;
                     while (i < body.size()) {
                         skip_ws(body, i);
@@ -1947,6 +1968,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         if (mk == "type") parse_jstr(body, i, item_type);
                         else if (mk == "role") parse_jstr(body, i, cm.role);
                         else if (mk == "content") parse_text(body, i, cm.content);
+                        else if (mk == "status" && i < body.size() && body[i] == '"') parse_jstr(body, i, status);
                         else if (mk == "call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                         else if (mk == "output") parse_text(body, i, fn_output);
                         else if (mk == "name") parse_jstr(body, i, fn_name);
@@ -1956,6 +1978,13 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     if (item_type == "function_call_output") {
                         rr.base.messages.push_back({"tool", std::move(fn_output), {}, std::move(cm.result_id)});
                     } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
+                        if (status == "incomplete") {
+                            if (!checked_results) {
+                                result_ids = response_result_ids(body, input_start);
+                                checked_results = true;
+                            }
+                            if (!result_ids.count(cm.result_id)) continue;
+                        }
                         if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
                         rr.base.messages.back().call_ids.push_back(std::move(cm.result_id));
                         rr.base.messages.back().append_calls(tool_call_text(fn_name, fn_args));
