@@ -74,6 +74,32 @@ with tempfile.TemporaryDirectory() as t:
                     assert f.read(128 * 64) == bytes([expert + tag]) * (128 * 64)
     print("ok   finished pack has all gate and up rows")
 
+    # A complete shard from a smaller model still has a valid header and all
+    # its bytes. Neither rank may advertise a full-sized tensor copied from it.
+    for file, shape in (("a.safetensors", [HIDDEN // 2]), ("b.safetensors", [VOCAB // 2, HIDDEN])):
+        name, original = shards[file]
+        shards[file] = (name, shape)
+        shard(file)
+        out = t / ("small-" + file)
+        r = sp.run(cmd(out, 2), capture_output=True, text=True)
+        assert r.returncode > 0 and name in r.stderr and file in r.stderr, r.stderr
+        assert not any(loadable(out, 2))
+        shards[file] = (name, original)
+        shard(file)
+    # The same size check applies to raw expert rows and converted float weights.
+    for name, dtype, shape, size in (
+        ("model.layers.1.mlp.experts.0.gate_proj.weight_packed", "U8", [128, 64], 128 * 64),
+        ("model.hc_head.hc_head_fn", "F32", [4, 4, HIDDEN // 2], 4 * 4 * HIDDEN // 2 * 4),
+    ):
+        file = "small.safetensors"
+        h = json.dumps({name: dict(dtype=dtype, shape=shape, data_offsets=[0, size])}).encode()
+        (m / file).write_bytes(struct.pack("<Q", len(h)) + h + bytes(size))
+        index.write_text(json.dumps({"weight_map": {**weight_map, name: file}}))
+        r = sp.run(cmd(t / "wrong-size", 2), capture_output=True, text=True)
+        assert r.returncode > 0 and name in r.stderr and file in r.stderr, r.stderr
+        assert not any(loadable(t / "wrong-size", 2))
+    print("ok   smaller model tensors leave no valid rank")
+
     # An entry absent from the index never reaches the shard reader.
     for tp in (1, 2):
         for field in ("gate_proj.weight_global_scale", "up_proj.weight_packed", "down_proj.weight_scale"):

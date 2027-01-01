@@ -391,12 +391,13 @@ static void convert_to_bf16(const std::string& dtype, const uint8_t* raw, size_t
 }
 
 // Four-bit weights in groups of 64 have the same shapes as 8-bit weights in groups
-// of 32, at twice the width. So each writer checks that a dequantized source is long enough.
-static thread_local size_t dequant_bytes = 0;
+// of 32, at twice the width. Check the available bytes after conversion. A complete
+// shard from a smaller checkpoint can also be short without any read error.
+static thread_local size_t source_bytes = SIZE_MAX;
 static bool source_fits(const void* src, size_t bytes) {
-    const size_t have = dequant_bytes;
-    dequant_bytes = 0;
-    return src && (!have || have >= bytes);
+    const size_t have = source_bytes;
+    source_bytes = SIZE_MAX;
+    return src && have >= bytes;
 }
 
 // Write a tensor replicated across all TP ranks
@@ -1192,14 +1193,11 @@ int main(int argc, char** argv) {
                             reinterpret_cast<const uint16_t*>(sc_buf.data()), sc.dtype,
                             reinterpret_cast<const uint16_t*>(bi_buf.data()), bi.dtype,
                             rows, K, sc.shape[1], bf16_buf.data());
-                        dequant_bytes = rows * K * 2;
+                        source_bytes = rows * K * 2;
                         return bf16_buf.data();
                     }
                     size_t elems = (ti.dtype == "BF16" || ti.dtype == "F16") ? (ti.nbytes / 2) : (ti.nbytes / 4);
-                    if (sh.rfind("dfly2/", 0) == 0) {
-                        if (!elems) return nullptr;
-                        dequant_bytes = elems * 2;
-                    }
+                    source_bytes = elems * 2;
                     if (ti.dtype == "BF16") return reinterpret_cast<const uint16_t*>(raw_buf.data());
                     bf16_buf.resize(elems);
                     convert_to_bf16(ti.dtype, raw_buf.data(), elems, bf16_buf.data());
@@ -1207,6 +1205,7 @@ int main(int argc, char** argv) {
                 };
                 auto as_f32 = [&]() -> const float* {
                     size_t elems = (ti.dtype == "F32") ? (ti.nbytes / 4) : (ti.nbytes / 2);
+                    source_bytes = elems * 4;
                     if (ti.dtype == "F32") return reinterpret_cast<const float*>(raw_buf.data());
                     f32_buf.resize(elems);
                     convert_to_f32(ti.dtype, raw_buf.data(), elems, f32_buf.data());
@@ -1245,18 +1244,22 @@ int main(int argc, char** argv) {
                         std::string et = tail.substr(d2 + 1);
                         const uint64_t inter_loc = static_cast<uint64_t>(kMoeInter / tp);
 
+                        auto packed = [&]() {
+                            source_bytes = raw_buf.size();
+                            return raw_buf.empty() ? nullptr : raw_buf.data();
+                        };
                         if (et == "gate_proj.weight_packed" || et == "up_proj.weight_packed") {
                             const bool is_up = (et[0] == 'u');
                             const uint64_t row_b = kLatentDim / 2;
                             const uint64_t exp_stride = (2 * inter_loc) * row_b;
                             const uint64_t sub = static_cast<uint64_t>(exp) * exp_stride + (is_up ? inter_loc * row_b : 0);
-                            ok = write_row_sharded(out_fds, layouts, p + "moe.exp_gu_w", sub, raw_buf.data(), kMoeInter, row_b);
+                            ok = write_row_sharded(out_fds, layouts, p + "moe.exp_gu_w", sub, packed(), kMoeInter, row_b);
                         } else if (et == "gate_proj.weight_scale" || et == "up_proj.weight_scale") {
                             const bool is_up = (et[0] == 'u');
                             const uint64_t row_b = kLatentDim / 16;
                             const uint64_t exp_stride = (2 * inter_loc) * row_b;
                             const uint64_t sub = static_cast<uint64_t>(exp) * exp_stride + (is_up ? inter_loc * row_b : 0);
-                            ok = write_row_sharded(out_fds, layouts, p + "moe.exp_gu_s", sub, raw_buf.data(), kMoeInter, row_b);
+                            ok = write_row_sharded(out_fds, layouts, p + "moe.exp_gu_s", sub, packed(), kMoeInter, row_b);
                         } else if (et == "gate_proj.weight_global_scale") {
                             float s2 = 1.0f / as_f32()[0];
                             ok = write_all_ranks(out_fds, layouts, p + "moe.exp_g_s2", static_cast<uint64_t>(exp) * 4, &s2, 4);
@@ -1270,12 +1273,12 @@ int main(int argc, char** argv) {
                             const uint64_t exp_stride = static_cast<uint64_t>(kLatentDim) * (inter_loc / 2);
                             ok = write_col_sharded(out_fds, layouts, p + "moe.exp_dn_w",
                                                    static_cast<uint64_t>(exp) * exp_stride,
-                                                   raw_buf.data(), kLatentDim, kMoeInter / 2);
+                                                   packed(), kLatentDim, kMoeInter / 2);
                         } else if (et == "down_proj.weight_scale") {
                             const uint64_t exp_stride = static_cast<uint64_t>(kLatentDim) * (inter_loc / 16);
                             ok = write_col_sharded(out_fds, layouts, p + "moe.exp_dn_s",
                                                    static_cast<uint64_t>(exp) * exp_stride,
-                                                   raw_buf.data(), kLatentDim, kMoeInter / 16);
+                                                   packed(), kLatentDim, kMoeInter / 16);
                         } else if (et == "down_proj.weight_global_scale") {
                             float s2 = 1.0f / as_f32()[0];
                             ok = write_all_ranks(out_fds, layouts, p + "moe.exp_dn_s2", static_cast<uint64_t>(exp) * 4, &s2, 4);
@@ -1477,7 +1480,7 @@ int main(int argc, char** argv) {
 
                 if (!ok) {
                     std::lock_guard<std::mutex> lk(err_mu);
-                    std::fprintf(stderr, "[hy41_pack] ERROR: failed packing tensor %s\n", name.c_str());
+                    std::fprintf(stderr, "[hy41_pack] ERROR: failed packing tensor %s from %s\n", name.c_str(), sh.c_str());
                     failed.store(true);
                     ::close(fd);
                     return;
