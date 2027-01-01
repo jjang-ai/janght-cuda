@@ -82,6 +82,16 @@ _RE_PARAM = re.compile(
 _RE_TO_HDR = re.compile(r"(?:^|\s)to=([^\s<]+)")
 
 
+def _unwrap_tool_ref(schema: Any) -> Any:
+    # A single reference with only field metadata around it has the same type as the reference.
+    parts = schema.get("allOf") if isinstance(schema, dict) else None
+    if (isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and parts[0].keys() == {"$ref"}
+            and schema.keys() <= {"allOf", "title", "description", "default", "examples"}):
+        return parts[0]
+    return schema
+
+
 def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Optional[set] = None) -> set:
     """JSON types a parameter schema allows, also for `"type": [..]` and `anyOf` / `oneOf` (optional fields)."""
     if not isinstance(schema, dict):
@@ -96,6 +106,7 @@ def _schema_types(schema: Any, root: Optional[Dict[str, Any]] = None, seen: Opti
         return literals & types if types and "any" not in types else literals
     seen = set() if seen is None else seen
     for sub in (schema.get("anyOf") or []) + (schema.get("oneOf") or []):
+        sub = _unwrap_tool_ref(sub)
         ref = sub.get("$ref") if root and isinstance(sub, dict) else None
         if isinstance(ref, str):
             target = _tool_schema(sub, root)
@@ -191,6 +202,7 @@ def _tool_schema(schema: Any, root: Dict[str, Any]) -> Dict[str, Any]:
     for _ in range(64):  # bound cycles and long chains
         if not isinstance(schema, dict):
             return {}
+        schema = _unwrap_tool_ref(schema)
         ref = schema.get("$ref")
         if not isinstance(ref, str) or not ref.startswith("#/"):
             return schema

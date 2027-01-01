@@ -607,6 +607,17 @@ class TestStatefulResponsesApi(AgentApiTestCase):
                   "word": "null", "spare": "null"}
         self.check_tool_arguments(values, params, dict(values, backup=None, spare=None, limit=10))
 
+    def test_described_tool_references(self):
+        # A description on an enum field can wrap its reference in allOf.
+        code = {"description": "Region code", "allOf": [{"$ref": "#/definitions/Code"}]}
+        optional = {"anyOf": [code, {"type": "null"}]}
+        params = {"type": "object", "definitions": {"Code": {"type": "string", "enum": ["123", "true"]}},
+                  "properties": {"region": code, "backup": optional, "empty": optional,
+                                 "missing": {"allOf": [{"$ref": "#/definitions/Missing"}]},
+                                 "multiple": {"allOf": [*code["allOf"], {}]}}}
+        values = {"region": "123", "backup": "true", "empty": "null", "missing": "7", "multiple": "8"}
+        self.check_tool_arguments(values, params, dict(values, empty=None, missing=7, multiple=8))
+
     def test_shared_tool_argument_choices(self):
         def ref(name):
             return {"$ref": "#/$defs/" + name}
