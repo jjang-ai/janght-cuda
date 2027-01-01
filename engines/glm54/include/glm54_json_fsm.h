@@ -437,6 +437,16 @@ struct SchemaNode {
     std::vector<PropEntry> props;
     uint64_t required_mask        = 0;
     uint64_t all_props_mask       = 0;
+    std::vector<uint64_t> required_groups;
+
+    bool may_close(uint64_t seen) const {
+        if ((seen & required_mask) != required_mask) return false;
+        for (uint64_t group : required_groups) {
+            if ((seen & group) == group) return true;
+        }
+        return required_groups.empty();
+    }
+
     bool     allow_additional     = true;
     uint32_t additional_schema_id = 0; // kAnyId
 
@@ -563,7 +573,8 @@ private:
         const detail::JsonValue& root,
         std::unordered_map<std::string, uint32_t>& ref_cache,
         int depth,
-        std::string* err)
+        std::string* err,
+        const detail::JsonValue* groups = nullptr)
     {
         SchemaNode n;
         n.kind = SchemaNode::kObject;
@@ -644,6 +655,21 @@ private:
             }
         }
 
+        // Convert the alternative required lists to masks after sorting the keys.
+        if (groups) {
+            if (n.props.size() > 64) return kInvalidId;
+            for (const auto& group : groups->arr) {
+                uint64_t mask = 0;
+                for (const auto& key : group.find("required")->arr) {
+                    if (key.kind != detail::JsonValue::kString) return kInvalidId;
+                    auto it = std::find_if(n.props.begin(), n.props.end(),
+                        [&](const auto& p) { return p.name == key.sval; });
+                    if (it == n.props.end()) return kInvalidId;
+                    mask |= 1ULL << it->bit_index;
+                }
+                n.required_groups.push_back(mask);
+            }
+        }
         uint32_t id = static_cast<uint32_t>(nodes_.size());
         nodes_.push_back(std::move(n));
         return id;
@@ -749,6 +775,27 @@ private:
         // anyOf / oneOf
         for (const char* kw : {"anyOf", "oneOf"}) {
             if (const auto* alts = v.find(kw); alts && alts->kind == detail::JsonValue::kArray && !alts->arr.empty()) {
+                // Required lists on an object constrain its keys without replacing its field schemas.
+                const auto* type = v.find("type");
+                const auto* props = v.find("properties");
+                auto required_only = [](const auto& branch) {
+                    const auto* keys = branch.find("required");
+                    return branch.obj.size() == 1 && keys && keys->kind == detail::JsonValue::kArray;
+                };
+                if (kw[0] == 'a' && type && type->sval == "object" && !v.find("oneOf") &&
+                    props && props->kind == detail::JsonValue::kObject && props->obj.size() <= 64 &&
+                    std::all_of(alts->arr.begin(), alts->arr.end(), required_only)) {
+                    // A field ignored by the old union path can be unsupported.
+                    // Only publish newly compiled references on success.
+                    const auto mark = nodes_.size();
+                    auto refs = ref_cache;
+                    uint32_t id = compile_object(v, root, refs, depth, nullptr, alts);
+                    if (id != kInvalidId) {
+                        ref_cache.swap(refs);
+                        return id;
+                    }
+                    nodes_.resize(mark);
+                }
                 SchemaNode n;
                 n.kind = (kw[0] == 'a') ? SchemaNode::kAnyOf : SchemaNode::kOneOf;
                 for (const auto& sub : alts->arr) {
@@ -1601,7 +1648,7 @@ private:
                     case Frame::kObjFirstOrClose:
                         if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
                         if (c == '}') {
-                            if ((f.seen_mask & on.required_mask) == on.required_mask) {
+                            if (on.may_close(f.seen_mask)) {
                                 finish_top_value(schema, br, false, c, out);
                             }
                             return;
@@ -1764,7 +1811,7 @@ private:
                     case Frame::kObjAfterValue:
                         if (detail::is_json_ws(c)) { out.push_back(std::move(br)); return; }
                         if (c == '}') {
-                            if ((f.seen_mask & on.required_mask) == on.required_mask) {
+                            if (on.may_close(f.seen_mask)) {
                                 finish_top_value(schema, br, false, c, out);
                             }
                             return;
