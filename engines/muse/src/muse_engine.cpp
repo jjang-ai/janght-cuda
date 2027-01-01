@@ -196,10 +196,29 @@ bool MuseEngine::init(const EngineOptions& opts, std::string* err) {
     MUSE_CUDA_CHECK(cudaHostAlloc(&h_pos_pin_,    max_verify * sizeof(int32_t), cudaHostAllocDefault));
     MUSE_CUDA_CHECK(cudaHostAlloc(&h_mask_pin_,   max_verify * sizeof(uint32_t), cudaHostAllocDefault));
 
-    if (comm_.is_distributed() && !comm_.tcp_barrier()) {
-        if (err) *err = "Startup barrier failed on rank " + std::to_string(opts_.rank);
-        destroy();
-        return false;
+    if (comm_.is_distributed()) {
+        // A worker with different layer counts or no drafter will not enter
+        // the same collectives. Compare global dimensions in the existing
+        // barrier word before the first exchange of model data.
+        uint32_t tag = 2166136261u;
+        auto add = [&](int v) { tag = (tag ^ static_cast<uint32_t>(v)) * 16777619u; };
+        auto shape = [&](const auto& cfg) {
+            add(cfg.num_layers); add(cfg.hidden_size); add(cfg.intermediate_size);
+            add(cfg.num_attention_heads); add(cfg.num_key_value_heads);
+            add(cfg.head_dim); add(cfg.vocab_size);
+        };
+        shape(c);
+        add(dflash2_.active());
+        if (dflash2_.active()) {
+            shape(dflash_weights_.cfg);
+            for (int layer : dflash_weights_.cfg.target_layer_ids) add(layer);
+        }
+        if (!comm_.tcp_barrier(tag)) {
+            if (err) *err = "Startup barrier failed on rank " + std::to_string(opts_.rank) +
+                            ". Check the peer connection, config.json and DFlash2 files on all ranks.";
+            destroy();
+            return false;
+        }
     }
 
     // 7. Sync full-row FP8 scales for row-parallel o_proj/down_proj (eliminates TP1-vs-TP2 weight scale

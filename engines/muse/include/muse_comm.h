@@ -99,7 +99,7 @@ public:
     bool alive() const;  // false once a peer has left or a transfer has failed; it does not recover
 
     // Control plane (RDMA mailbox for decode steps + TCP fallback with exact sequence watermark)
-    bool tcp_barrier();
+    bool tcp_barrier(uint32_t tag = 0x5A5A2026u);
     bool bcast_ctrl(void* buf, size_t nbytes);
     bool send_step(uint32_t op);
     bool recv_op(uint32_t* op);

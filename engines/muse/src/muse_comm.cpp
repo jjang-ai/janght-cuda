@@ -1844,9 +1844,9 @@ bool DirectComm::allgather_small(const void* send_buf, void* recv_all_buf, size_
     return exchange_small(send_buf, dst + static_cast<size_t>(rank_ ^ 1) * nbytes, nbytes);
 }
 
-bool DirectComm::tcp_barrier() {
+bool DirectComm::tcp_barrier(uint32_t s) {
     if (world_size_ <= 1) return true;
-    uint32_t s = 0x5A5A2026u, r = 0;
+    uint32_t r = 0;
     if (is_roce_tp4()) {
         if (!impl_) return false;
         if (rank_ == 0) {
