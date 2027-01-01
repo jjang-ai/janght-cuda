@@ -40,6 +40,7 @@ pub enum SchemaNode {
         props: Vec<(String, u32, Vec<u8>)>,
         required_mask: u64,
         required_high: Vec<usize>,
+        required_groups: Vec<Vec<usize>>,
         // Indices sorted by quoted spelling for matching closed keys.
         key_order: Vec<usize>,
         additional: AdditionalProps,
@@ -76,6 +77,7 @@ impl CompiledSchema {
                 props: Vec::new(),
                 required_mask: 0,
                 required_high: Vec::new(),
+                required_groups: Vec::new(),
                 key_order: Vec::new(),
                 additional: AdditionalProps::True,
             },
@@ -89,9 +91,15 @@ impl CompiledSchema {
 
     /// Compile a JSON Schema object into a flat arena.
     pub fn compile(schema: &Value) -> Result<Arc<Self>, String> {
+        // Fields ignored by the old union path may use unsupported schemas.
+        // If compiling them fails, keep accepting the original request.
+        Self::compile_inner(schema, true).or_else(|_| Self::compile_inner(schema, false))
+    }
+
+    fn compile_inner(schema: &Value, use_groups: bool) -> Result<Arc<Self>, String> {
         let mut nodes = vec![SchemaNode::Any];
         let defs = collect_defs(schema);
-        let mut refs = Refs::default();
+        let mut refs = Refs { use_groups, ..Refs::default() };
         let root = compile_node(schema, &defs, &mut refs, &mut nodes, 0)?;
         // Each `$ref` target is compiled once: a recursive schema becomes a cycle, not a tree.
         while let Some((target, id)) = refs.todo.pop() {
@@ -163,6 +171,7 @@ fn collect_defs(root: &Value) -> HashMap<String, &Value> {
 /// The node of every `$ref` target met so far, and the targets still to compile.
 #[derive(Default)]
 struct Refs {
+    use_groups: bool,
     ids: HashMap<String, u32>,
     todo: Vec<(String, u32)>,
 }
@@ -189,6 +198,29 @@ fn type_bits(item: &Value) -> u8 {
         Value::Array(_) => 32,
         Value::Object(_) => 64,
     }
+}
+
+// Only a list of required keys per branch can be checked at object close.
+// The indices follow the same property iteration order as the object compiler.
+fn required_groups(schema: &Value, choices: &[Value]) -> Option<Vec<Vec<usize>>> {
+    if choices.is_empty() || schema.get("type")? != "object" || schema.get("oneOf").is_some() {
+        return None;
+    }
+    let fields = schema.get("properties")?.as_object()?;
+    let indices: HashMap<_, _> = fields.keys().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+    let mut groups = Vec::new();
+    for choice in choices {
+        if choice.as_object()?.len() != 1 {
+            return None;
+        }
+        let keys = choice.get("required")?.as_array()?;
+        let mut group = Vec::with_capacity(keys.len());
+        for key in keys {
+            group.push(*indices.get(key.as_str()?)?);
+        }
+        groups.push(group);
+    }
+    Some(groups)
 }
 
 fn compile_node(
@@ -257,8 +289,15 @@ fn compile_node(
     }
 
     // `anyOf` / `oneOf`
+    let mut groups = None;
     for union_key in ["anyOf", "oneOf"] {
         if let Some(arr) = obj.get(union_key).and_then(|v| v.as_array()) {
+            if refs.use_groups && union_key == "anyOf" {
+                groups = required_groups(val, arr);
+                if groups.is_some() {
+                    break; // Compile the enclosing object once, including all field schemas.
+                }
+            }
             if arr.is_empty() {
                 return Err(format!("json_schema {union_key} must not be empty"));
             }
@@ -420,6 +459,7 @@ fn compile_node(
                 },
                 props,
                 required_mask,
+                required_groups: groups.unwrap_or_default(),
                 additional,
             });
             Ok(id)
@@ -838,20 +878,24 @@ fn step_branch(schema: &CompiledSchema, br: &Branch, b: u8, out: &mut Vec<Branch
                 push_unique(out, br.clone());
                 return;
             }
-            let (props, req_mask, required_high, additional) = match &schema.nodes[*node_id as usize] {
+            let (props, req_mask, required_high, groups, additional) = match &schema.nodes[*node_id as usize] {
                 SchemaNode::Object {
                     props,
                     required_mask,
                     required_high,
+                    required_groups,
                     additional,
                     ..
-                } => (props.as_slice(), *required_mask, required_high.as_slice(), additional),
-                SchemaNode::Any => (&[][..], 0u64, &[][..], &AdditionalProps::True),
+                } => (props.as_slice(), *required_mask, required_high.as_slice(), required_groups.as_slice(), additional),
+                SchemaNode::Any => (&[][..], 0u64, &[][..], &[][..], &AdditionalProps::True),
                 _ => return,
             };
             if b == b'}' {
                 if !*after_comma && (*seen_mask & req_mask) == req_mask
                     && required_high.iter().all(|&i| seen(*seen_mask, &br.high, i))
+                    && (groups.is_empty() || groups.iter().any(|keys| {
+                        keys.iter().all(|&i| seen(*seen_mask, &br.high, i))
+                    }))
                 {
                     let mut next = br.clone();
                     next.high.truncate(br.high.len() - extra_words(props.len()));

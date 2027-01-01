@@ -1117,3 +1117,42 @@ async fn test_null_response_format_keeps_responses_text_format() {
         assert_eq!(group, [Some(first.clone()), Some(first.clone()), None, None, None]);
     }
 }
+
+#[test]
+fn any_of_required_fields_keeps_the_object_rules() {
+    let row = json!({
+        "type":"object", "required":["status"], "additionalProperties":false,
+        "properties":{"status":{"enum":["ok","retry"]},"code":{"type":"integer"},
+                      "names":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":2}},
+        "anyOf":[{"required":["code"]},{"required":["names"]}]
+    });
+    let schema = json!({"type":"array","items":row});
+    let fsm = JsonFsm::new(CompiledSchema::compile(&schema).unwrap());
+    assert!(fsm.validates_full(r#"[{"status":"ok","code":1},{"names":["a"],"status":"retry"}]"#));
+    assert!(fsm.validates_full(r#"[{"code":1,"names":["b"],"status":"ok"}]"#));
+    for bad in [
+        r#"[{"code":5}]"#,
+        r#"[{"status":"ok"}]"#,
+        r#"[{"code":"5","status":"ok"}]"#,
+        r#"[{"code":5,"status":"bad"}]"#,
+        r#"[{"code":5,"status":"ok","unknown":1}]"#,
+        r#"[{"names":[],"status":"ok"}]"#,
+    ] {
+        assert!(!fsm.validates_full(bad), "accepted {bad}");
+    }
+
+    let mut wide = json!({"type":"object","properties":{},
+        "anyOf":[{"required":["k1","k65"]},{"required":["k66"]}]});
+    for n in 0..67 {
+        wide["properties"][format!("k{n}")] = json!({"type":"integer"});
+    }
+    let fsm = JsonFsm::new(CompiledSchema::compile(&wide).unwrap());
+    assert!(!fsm.validates_full(r#"{"k1":7}"#));
+    assert!(fsm.validates_full(r#"{"k65":2,"k1":7}"#));
+    assert!(fsm.validates_full(r#"{"k66":8}"#));
+
+    // An unsupported definition previously skipped by the union must not reject the request.
+    let mut unsupported = row;
+    unsupported["properties"]["code"] = json!({"$ref":"#/$defs/missing"});
+    assert!(CompiledSchema::compile(&unsupported).is_ok());
+}
