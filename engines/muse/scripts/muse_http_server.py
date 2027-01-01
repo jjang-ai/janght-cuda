@@ -294,6 +294,8 @@ class IncrementalTextDecoder:
 
 
 def _tools_disabled(body: Dict[str, Any]) -> bool:
+    if not body.get("tools"):
+        return True
     choice = body.get("tool_choice")
     return choice == "none" or (isinstance(choice, dict) and choice.get("type") == "none")
 

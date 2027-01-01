@@ -37,6 +37,44 @@ class TestToolChoice(AgentApiTestCase):
                 json.loads(line, object_hook=collect)
         return found
 
+    def test_no_tools_keeps_examples_as_text(self):
+        messages = [{"role": "user", "content": "Show me a lookup example."}]
+        example = ('Example: <atem:function_calls><atem:invoke name="lookup">'
+                   '<atem:parameter name="x">42</atem:parameter></atem:invoke>'
+                   '</atem:function_calls> is a call.')
+        for recipient, text in (("user", example), ("lookup", '{"x":42}')):
+            self.TOKENS = [*f" to={recipient}".encode(), SPECIAL["<|message|>"], *text.encode(), SPECIAL["<|eot|>"]]
+            for route in ("chat/completions", "responses", "messages"):
+                body = dict(input=messages) if route == "responses" else dict(messages=messages)
+                for stream in (False, True):
+                    for tools in ({}, {"tools": []}, {"tools": None}):
+                        with self.subTest(route=route, stream=stream, tools=tools, recipient=recipient):
+                            status, raw = self.request("POST", "/v1/" + route, dict(body, stream=stream, **tools))
+                            self.assertEqual(status, 200, raw)
+                            self.assertEqual(self.names(raw, stream), set())
+                            events = self.sse_events(raw) if stream else []
+                            reply = events[-1][1] if stream else json.loads(raw)
+                            if route == "chat/completions":
+                                choice = reply["choices"][0]
+                                self.assertEqual(choice["finish_reason"], "stop")
+                                got = ("".join(e["choices"][0]["delta"].get("content", "") for _, e in events)
+                                       if stream else choice["message"]["content"])
+                            elif route == "responses":
+                                response = reply["response"] if stream else reply
+                                self.assertEqual(response["status"], "completed")
+                                self.assertEqual([i["type"] for i in response["output"]], ["message"])
+                                got = response["output"][0]["content"][0]["text"]
+                                if stream:
+                                    self.assertEqual("".join(e["delta"] for t, e in events
+                                                             if t == "response.output_text.delta"), text)
+                            elif stream:
+                                self.assertEqual(events[-2][1]["delta"]["stop_reason"], "end_turn")
+                                got = "".join(e["delta"]["text"] for t, e in events if t == "content_block_delta")
+                            else:
+                                self.assertEqual(reply["stop_reason"], "end_turn")
+                                got = reply["content"][0]["text"]
+                            self.assertEqual(got, text)
+
     def test_allowed_tools(self):
         hosted = {"type": "web_search"}
         messages = [{"role": "user", "content": "Read the note"}]
