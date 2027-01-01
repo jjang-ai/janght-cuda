@@ -1591,6 +1591,7 @@ static void select_tool(ParsedReq& r) {
         if (r.text_only) r.require_tool = false; // none of the list is offered: answer with text
         return;
     }
+    if (r.tools_json.empty()) r.text_only = true;
     if (r.chosen_tool.empty()) return;
     for (const auto& raw : r.tools_json) {
         json_fsm::detail::JsonValue tool;
@@ -3137,7 +3138,8 @@ static void handle_client(int cfd, glm54_engine_t* eng, const HfBpeTokenizer& to
                     json_escape(clean_content) + "\",\"annotations\":[]}]}}\n\n";
                 for (size_t k = 0; k < tcs.size(); ++k) {
                     const std::string idx = "\"output_index\":" + std::to_string(k + (sctx.full_reasoning.empty() ? 1 : 2));
-                    const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx;
+                    const std::string at = "\"item_id\":\"fc_" + json_escape(rid) + "_" + std::to_string(k) + "\"," + idx +
+                        ",\"name\":\"" + json_escape(tcs[k].first) + "\"";
                     const std::string args = json_escape(tcs[k].second);
                     done_evs +=
                         "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\"," + idx +

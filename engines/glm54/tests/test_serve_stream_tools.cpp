@@ -88,7 +88,16 @@ int main() {
     load_tokenizer(); // one token per byte, one per marker
     const std::string call = "<tool_call>read<arg_key>path</arg_key><arg_value>a \"b\"\n</arg_value></tool_call>";
     const std::string ask = R"("messages":[{"role":"user","content":"hi"}]})";
-    const std::string stream = R"({"stream":true,)" + ask;
+    const std::string literal = "Example: <tool_call>stock</tool_call>.";
+    for (const std::string start : {"{", R"({"stream":true,)"}) {
+        for (const char* fields : {"", R"("tools":[],)", R"("tools":null,"tool_choice":"auto",)"}) {
+            reply("plan</think>" + literal);
+            const auto r = post("/v1/chat/completions", start + fields + ask);
+            CHECK(joined(r, "content") == literal && joined(r, "reasoning_content") == "plan" &&
+                  !has(r, "\"tool_calls\"") && joined(r, "finish_reason") == "stop",
+                  "changed a literal example without tools: %s%s", start.c_str(), fields);
+        }
+    }
     // A tool list may still be present when the caller asks for a text-only turn.
     const std::string list = R"("tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],)";
     const std::string none = R"("tool_choice":"none",)";
@@ -127,6 +136,7 @@ int main() {
         }
     }
 
+    const std::string stream = R"({"stream":true,)" + list + ask;
     reply("plan</think>Looking." + call + call);
     std::string out = post("/v1/chat/completions", stream);
     CHECK(joined(out, "role") == "assistant", "missing or repeated assistant role in chat stream");
@@ -136,7 +146,7 @@ int main() {
     CHECK(joined(out, "arguments") == args + args, "arguments: %s", joined(out, "arguments").c_str());
     CHECK(has(out, "\"index\":0,\"id\"") && has(out, "\"index\":1,\"id\""), "calls are not numbered");
     CHECK(has(out, "\"finish_reason\":\"tool_calls\""), "finish_reason is not tool_calls");
-    const std::string plain = post("/v1/chat/completions", "{" + ask);
+    const std::string plain = post("/v1/chat/completions", "{" + list + ask);
     CHECK(joined(plain, "arguments") == args + args && has(plain, "\"finish_reason\":\"tool_calls\""), "plain reply changed");
 
     reply("</think>if a < b: <tool> <tool_call"); // looks like a call but is not
@@ -291,6 +301,16 @@ int main() {
     const std::string example = "Example: " + call + " done.";
     for (bool s : {false, true}) {
         const std::string start = s ? R"({"stream":true,)" : "{";
+        for (const char* fields : {"", R"("tools":[],)", R"("tools":null,)"}) {
+            reply(example);
+            out = post("/v1/responses", start + fields + R"("input":"show an example"})");
+            CHECK(!has(out, "function_call") && joined(out, "output_text") == example &&
+                  (!s || deltas("response.output_text.delta") == example),
+                  "Responses changed an example without tools: %s%s", start.c_str(), fields);
+            out = post("/v1/messages", start + fields + ask);
+            CHECK(!has(out, "tool_use") && joined(out, "text") == example && joined(out, "stop_reason") == "end_turn",
+                  "Messages changed an example without tools: %s%s", start.c_str(), fields);
+        }
         for (bool think : {false, true}) {
             reply((think ? "plan</think>" : "") + example + (think ? "END hidden" : ""));
             const auto fields = think ? none + functions + R"("reasoning":{"effort":"high"},"stop":"END",)" : functions + none;
@@ -305,7 +325,7 @@ int main() {
         CHECK(has(tok.decode(g_prompt), "<tools>") && has(out, R"("type":"function_call")"), "auto no longer calls tools");
     }
     for (const char* extra : {"", ",\"stop\":\"ZZ\""}) {
-        const std::string rs = std::string(R"({"stream":true,"input":"hi")") + extra + "}";
+        const std::string rs = "{" + functions + R"("stream":true,"input":"hi")" + extra + "}";
         reply("Looking." + call + call);
         out = post("/v1/responses", rs);
         CHECK(deltas("response.output_text.delta") == "Looking.", "responses text%s: %s", extra, deltas("response.output_text.delta").c_str());
@@ -353,7 +373,7 @@ int main() {
     // Every event names the place its item has in the finished response, with reasoning before the message or without.
     for (const char* think : {"plan", ""}) {
         reply(std::string(think) + "</think>Looking." + call + call);
-        out = post("/v1/responses", R"({"stream":true,"input":"hi","enable_thinking":true})");
+        out = post("/v1/responses", "{" + functions + R"("stream":true,"input":"hi","enable_thinking":true})");
         const std::string end = out.substr(out.find("\"output\":[", out.find("event: response.completed\n")));
         const size_t rid = out.find("\"id\":\"") + 6;
         const std::string r = out.substr(rid, out.find('"', rid) - rid); // the response's id

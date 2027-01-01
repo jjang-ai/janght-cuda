@@ -432,9 +432,10 @@ int main() {
         {"type":"tool_result","tool_use_id":"z","content":"A"},{"type":"text","text":"more"}]}]})", "/v1/messages");
     CHECK(has(p, ab + "<|user|>more"), "messages tool_use_id: %s", p.c_str());
 
+    const std::string saved_tools = R"("tools":[{"type":"function","name":"read"},{"type":"function","name":"ls"}],)";
     for (const char* stream : {"false", "true"}) {
         reply("<tool_call>read</tool_call><tool_call>ls</tool_call>");
-        const auto first = post("/v1/responses", std::string(R"({"input":"go","stream":)") + stream + "}");
+        const auto first = post("/v1/responses", "{" + saved_tools + R"("input":"go","stream":)" + stream + "}");
         const auto start = first.find("\"id\":\"resp_") + 6;
         const auto id = first.substr(start, first.find('"', start) - start);
         CHECK(has(first, "call_" + id + "_0") && has(first, "call_" + id + "_1"), "missing call ids");
@@ -446,7 +447,7 @@ int main() {
     // The same when the server keeps the conversation.
     for (const char* stream : {"false", "true"}) {
         reply("Looking.<tool_call>ls<arg_key>d</arg_key><arg_value>/x</arg_value></tool_call>");
-        const std::string first = post("/v1/responses", std::string(R"({"input":"go","stream":)") + stream + "}");
+        const std::string first = post("/v1/responses", "{" + saved_tools + R"("input":"go","stream":)" + stream + "}");
         const size_t at = first.find("\"id\":\"resp_") + 5;
         p = prompt("{\"previous_response_id\":" + first.substr(at, first.find('"', at + 1) + 1 - at) +
                    R"(,"input":[{"type":"function_call_output","call_id":"c","output":"AAA"}]})", "/v1/responses");
@@ -489,7 +490,7 @@ int main() {
                 const std::string want = !single ? "listreadread" : named ? "read" : unlisted ? "other" : "list";
                 CHECK(has(wire, "200 OK"), "%s refused", label.c_str());
                 if (stream && !chat && !messages) {
-                    for (const std::string kind : {"output_item.added", "output_item.done", "completed"}) {
+                    for (const std::string kind : {"output_item.added", "function_call_arguments.done", "output_item.done", "completed"}) {
                         std::string names;
                         const auto event = "event: response." + kind + "\n";
                         for (size_t i = 0; (i = wire.find(event, i)) != std::string::npos; ++i)
