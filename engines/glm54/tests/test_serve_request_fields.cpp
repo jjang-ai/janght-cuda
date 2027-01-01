@@ -406,6 +406,45 @@ int main() {
     // The template uses the previous turn's call order, even for a subset of the results.
     const std::string ab = "<|observation|><tool_response>A</tool_response><tool_response>B</tool_response>";
     const std::string ba = "<|observation|><tool_response>B</tool_response><tool_response>A</tool_response>";
+    // Responses may put an explicit thought before the answer or between its calls.
+    for (bool stream : {false, true}) {
+        const std::string start = stream ? R"({"stream":true,)" : "{";
+        const std::string thought = R"({"type":"reasoning","summary":[{"text":"short"}],"content":[
+            {"type":"reasoning_text","text":"check "},{"type":"reasoning_text","text":"both"}]},)";
+        const std::string answer = R"({"role":"assistant","content":[{"type":"output_text","text":"Looking."}]},)";
+        const std::string call = R"({"type":"function_call","call_id":"a","name":"read","arguments":"{}"},)";
+        const std::string rest = R"({"type":"reasoning","encrypted_content":"hidden","summary":[]},
+            {"type":"function_call","call_id":"b","name":"ls","arguments":"{}"},
+            {"type":"function_call_output","call_id":"b","output":"B"},
+            {"type":"function_call_output","call_id":"a","output":"A"}]})";
+        const std::string input = start + R"("input":[{"role":"user","content":"go"},)";
+        const std::string expected_turn = "<|user|>go<|assistant|><think>check both</think>Looking.";
+        for (const auto& items : {thought + answer + call, answer + call + thought,
+                 std::string(R"({"type":"reasoning","content":"check "},)") + answer + call +
+                     R"({"type":"reasoning","text":"both"},)"}) {
+            p = prompt(input + items + rest, "/v1/responses");
+            CHECK(has(p, expected_turn + "<tool_call>read</tool_call><tool_call>ls</tool_call>" + ab),
+                  "replayed reasoning or result order changed: %s", p.c_str());
+        }
+
+        // Two answers in a row keep their own thoughts.
+        p = prompt(input + R"({"type":"reasoning","content":"first"},{"role":"assistant","content":"One."},
+            {"type":"reasoning","content":"second"},{"role":"assistant","content":"Two."},{"role":"user","content":"more"}]})", "/v1/responses");
+        CHECK(has(p, "<think>first</think>One.") && has(p, "<think>second</think>Two."),
+              "a thought moved to another answer: %s", p.c_str());
+
+        reply("ok");
+        const auto first = post("/v1/responses", input + thought + answer + R"({"role":"user","content":"more"}]})");
+        const auto at = first.find("\"id\":\"resp_") + 6;
+        const auto id = first.substr(at, first.find('"', at) - at);
+        auto prefix = g_prompt;
+        CHECK(has(tok.decode(prefix), expected_turn + "<|user|>more"), "plain replay lost its thought");
+        prefix.insert(prefix.end(), g_reply.begin(), g_reply.end() - 1);
+        prompt(start + "\"previous_response_id\":\"" + id + R"(","input":"next"})", "/v1/responses");
+        CHECK(g_prompt.size() > prefix.size() && std::equal(prefix.begin(), prefix.end(), g_prompt.begin()),
+              "saved input changed on the next request");
+    }
+
     auto results = [&](const char* a, const char* b, const char* first, const char* second) {
         return prompt(std::string(R"({"messages":[{"role":"assistant","tool_calls":[{"id":")") + a +
             R"(","function":{"name":"read"}},{"id":"other","function":{"name":"ls"}},{"id":")" + b +

@@ -1916,6 +1916,13 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
         } else if (k == "tool_choice" && i < body.size() && body[i] == '{') {
             read_tool_choice(body, i, rr.base);
         } else if (k == "input") {
+            // A thought belongs to the answer or call after it, or else to the turn before it.
+            std::string pending_reasoning;
+            auto keep_reasoning = [&] {
+                if (!rr.base.messages.empty() && rr.base.messages.back().role == "assistant")
+                    rr.base.messages.back().reasoning += pending_reasoning;
+                pending_reasoning.clear();
+            };
             if (i < body.size() && body[i] == '"') {
                 std::string s;
                 if (parse_jstr(body, i, s)) rr.base.messages.push_back({"user", std::move(s)});
@@ -1926,6 +1933,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     if (i >= body.size() || body[i] == ']') { if (i < body.size()) ++i; break; }
                     if (body[i] == ',') { ++i; continue; }
                     if (body[i] == '"') {
+                        keep_reasoning();
                         std::string s;
                         if (parse_jstr(body, i, s)) rr.base.messages.push_back({"user", std::move(s)});
                         continue;
@@ -1935,6 +1943,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                     ChatMsg cm{};
                     std::string item_type;
                     std::string fn_output, fn_name, fn_args;
+                    std::string item_text;
                     while (i < body.size()) {
                         skip_ws(body, i);
                         if (i >= body.size() || body[i] == '}') { if (i < body.size()) ++i; break; }
@@ -1946,6 +1955,7 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         skip_ws(body, i);
                         if (mk == "type") parse_jstr(body, i, item_type);
                         else if (mk == "role") parse_jstr(body, i, cm.role);
+                        else if (mk == "text" && i < body.size() && body[i] == '"') parse_jstr(body, i, item_text);
                         else if (mk == "content") parse_text(body, i, cm.content);
                         else if (mk == "call_id" && i < body.size() && body[i] == '"') parse_jstr(body, i, cm.result_id);
                         else if (mk == "output") parse_text(body, i, fn_output);
@@ -1953,17 +1963,25 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         else if (mk == "arguments") parse_jstr(body, i, fn_args);
                         else { const size_t at = i; skip_jval(body, i); if (i == at) ++i; }
                     }
-                    if (item_type == "function_call_output") {
+                    if (item_type == "reasoning") {
+                        // Ignore summaries and encrypted items. Only replay explicit text.
+                        pending_reasoning += cm.content.empty() ? item_text : cm.content;
+                    } else if (item_type == "function_call_output") {
+                        keep_reasoning();
                         rr.base.messages.push_back({"tool", std::move(fn_output), {}, std::move(cm.result_id)});
                     } else if (item_type == "function_call") { // part of the same turn as the text and calls before it
                         if (rr.base.messages.empty() || rr.base.messages.back().role != "assistant") rr.base.messages.push_back({"assistant", ""});
                         rr.base.messages.back().call_ids.push_back(std::move(cm.result_id));
                         rr.base.messages.back().append_calls(tool_call_text(fn_name, fn_args));
+                        keep_reasoning();
                     } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
+                        if (cm.role != "assistant") keep_reasoning();
                         rr.base.messages.push_back(std::move(cm));
+                        keep_reasoning();
                     }
                 }
+                keep_reasoning();
             } else {
                 const size_t at = i;
                 skip_jval(body, i);
