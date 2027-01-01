@@ -80,6 +80,33 @@ def test_required_call():
                 assert srv.prompts()[-1] == chat + end + answer
 
 
+def test_required_call_near_context_limit():
+    reply = [THINK_END, *weather("Oslo"), EOS]
+    with server(*([reply] * 15)) as srv:
+        for route, base in ROUTES.items():
+            path = "/v1/" + route
+            choice = {"type": "tool", "name": "weather"} if route == "messages" else "required"
+            srv.request(path, base)
+            # The byte tokenizer gives the original user text ("Hi") two tokens.
+            overhead = len((srv.path / "prompts").read_text().splitlines()[-1].split()) - 2
+            for room in (96, 64):
+                user = "x" * (65536 - overhead - room)
+                body = dict(base, tool_choice=choice, max_tokens=64)
+                if route == "responses":
+                    body["input"] = user
+                else:
+                    body["messages"] = [{"role": "user", "content": user}]
+                for stream in (False, True):
+                    got = srv.request(path, dict(body, stream=stream))
+                    assert names(route, got, stream) == ["weather"], (route, stream, room)
+                    prompt = srv.prompts()[-1]
+                    assert user in prompt and "MUST call" in prompt and save_len(srv) == 0
+                if route == "messages":
+                    count = srv.request(path + "/count_tokens", body)["input_tokens"]
+                    assert count == len((srv.path / "prompts").read_text().splitlines()[-1].split())
+
+
 if __name__ == "__main__":
     test_named_tool()
     test_required_call()
+    test_required_call_near_context_limit()

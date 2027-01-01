@@ -42,7 +42,8 @@ public:
         const std::string& tools_json = "",
         bool add_generation_prompt = true,
         bool enable_thinking = true,
-        bool preserve_thinking = true) const;
+        bool preserve_thinking = true,
+        bool require_tool = false) const;
 
     // Decode pieces for JSON Schema FSM precompilation
     const std::vector<std::string>& pieces() const noexcept { return id_to_piece_; }

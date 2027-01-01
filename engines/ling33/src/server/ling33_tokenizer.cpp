@@ -639,7 +639,8 @@ std::string Tokenizer::format_chat(
     const std::string& tools_json,
     bool add_generation_prompt,
     bool enable_thinking,
-    bool preserve_thinking) const
+    bool preserve_thinking,
+    bool require_tool) const
 {
     std::string out = "<role>SYSTEM</role>";
     size_t start_idx = 0;
@@ -655,8 +656,9 @@ std::string Tokenizer::format_chat(
         start_idx = 1;
     }
     if (!tools_json.empty()) {
-        out += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+        out += require_tool ? "# Tools\n\nYou MUST call a tool.\n\n"
+                            : "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n";
+        out += "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
             + tools_json +
             "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\n"
             "If you need to use a function, for each function call, output the function name and arguments within the following XML format:\n"

@@ -1284,11 +1284,6 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
     const bool preserve_thinking = !keep || !keep->is_bool() || keep->bool_val;
     std::string prompt_str = tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking);
     auto pids = tok.encode(prompt_str);
-    if (count_tokens) {
-        send_http(fd, 200, "OK", "application/json",
-                  "{\"input_tokens\":" + std::to_string(pids.size()) + "}");
-        ::close(fd); return;
-    }
     // The saved tool thoughts must not take the room of the answer: what it may use, up to a quarter of the context.
     const int quarter = engine.max_seq_len() / 4;
     const int answer = std::max(1, sp.max_tokens < 0 ? quarter : std::min(sp.max_tokens, quarter));
@@ -1301,17 +1296,36 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         }
         if (retry) pids = tok.encode(tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking));
     }
+    if (must_call) {
+        const auto end = std::find(pids.rbegin(), pids.rend(), kEosTokId);
+        if (end != pids.rend()) {
+            const auto prev = std::find(end + 1, pids.rend(), kEosTokId);
+            sp.save_len = static_cast<int>(pids.rend() - prev);
+            // If the extra line alone would crowd out the prompt or the requested
+            // reply, put the instruction in the existing tool description instead.
+            const int room = engine.max_seq_len() - static_cast<int>(pids.size());
+            const int without_line = room + static_cast<int>(prev - end);
+            if (without_line > 0 && (room <= 0 || (room < sp.max_tokens && without_line >= sp.max_tokens))) {
+                msgs.pop_back();
+                auto shorter = tok.encode(tok.format_chat(msgs, tools_json, true, enable_thinking, preserve_thinking, true));
+                if (shorter.size() < pids.size()) {
+                    pids = std::move(shorter);
+                    sp.save_len = 0;
+                }
+            }
+        }
+    }
+    if (count_tokens) {
+        send_http(fd, 200, "OK", "application/json",
+                  "{\"input_tokens\":" + std::to_string(pids.size()) + "}");
+        ::close(fd); return;
+    }
     if (static_cast<int>(pids.size()) >= engine.max_seq_len()) {
         send_http(fd, 400, "Bad Request", "application/json", "{\"error\":\"prompt exceeds max_seq_len\"}");
         ::close(fd); return;
     }
     const int rem_ctx = engine.max_seq_len() - static_cast<int>(pids.size());
     sp.max_tokens = (sp.max_tokens < 0) ? rem_ctx : std::min(sp.max_tokens, rem_ctx);
-    if (must_call) { // the next turn leaves that line out, so the chat is saved up to it
-        const auto line_end = std::find(pids.rbegin(), pids.rend(), kEosTokId);
-        if (line_end != pids.rend())
-            sp.save_len = static_cast<int>(pids.rend() - std::find(line_end + 1, pids.rend(), kEosTokId));
-    }
 
     // Wire JSON Schema FSM bitmask callback with 256-slot FNV-1a LRU (keeps DSpark ON!)
     std::unique_ptr<JsonSchemaConstrainedSession> fsm;
