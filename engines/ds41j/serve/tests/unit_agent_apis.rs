@@ -955,6 +955,84 @@ async fn test_chained_responses_keep_developer_messages_next_to_instructions() {
 }
 
 #[tokio::test]
+async fn responses_replay_explicit_reasoning_with_answers_and_parallel_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let calls = r#"<｜DSML｜ calls><｜DSML｜ invoke name="stock"></｜DSML｜ invoke><｜DSML｜ invoke name="cost"></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    let backend = RecordingBackend::new(Arc::clone(&tok), &format!("check both</think>Checking.{calls}"));
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let tools = json!([{"type":"function","name":"stock"},{"type":"function","name":"cost"}]);
+    let user = json!({"role":"user","content":"Check the lamps."});
+    let thought = json!({"type":"reasoning","summary":[{"type":"summary_text","text":"short"}],
+        "content":[{"type":"reasoning_text","text":"check "},{"type":"reasoning_text","text":"both"}]});
+    let opaque = json!({"type":"reasoning","summary":[],"encrypted_content":"hidden"});
+    let answer = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]});
+    let next = json!({"role":"user","content":"Next?"});
+    for stream in [false, true] {
+        let ask = async |mut req: Value| {
+            req["stream"] = json!(stream);
+            let (code, body) = send_req(&st, "POST", "/v1/responses", Some(&req)).await;
+            assert_eq!(code, 200, "{body}");
+            let v: Value = if stream {
+                let last = body.lines().filter_map(|s| s.strip_prefix("data: ")).last().unwrap();
+                serde_json::from_str::<Value>(last).unwrap()["response"].clone()
+            } else {
+                serde_json::from_str(&body).unwrap()
+            };
+            (v, backend.prompts.lock().unwrap().last().unwrap().clone())
+        };
+        let (first, _) = ask(json!({"input":[user],"tools":tools})).await;
+        let a = &first["output"][2];
+        let b = &first["output"][3];
+        let one = json!({"type":"function_call_output","call_id":a["call_id"],"output":"four left"});
+        let two = json!({"type":"function_call_output","call_id":b["call_id"],"output":"ten each"});
+        let (_, saved) = ask(json!({"input":[two,one],"tools":tools,"previous_response_id":first["id"]})).await;
+        let prompt = tok.decode(&saved);
+        assert!(prompt.contains("<think>check both</think>Checking."), "{prompt}");
+        assert!(prompt.find("four left").unwrap() < prompt.find("ten each").unwrap());
+        for items in [
+            json!([user,thought,answer,a,opaque,b,two,one]),
+            json!([user,answer,a,thought,b,two,one]),
+            json!([user,{"type":"reasoning","content":"check "},answer,a,
+                {"type":"reasoning","text":"both"},b,two,one]),
+        ] {
+            let (_, replayed) = ask(json!({"input":items,"tools":tools})).await;
+            assert_eq!(tok.decode(&replayed), prompt);
+            assert_eq!(replayed, saved);
+        }
+        let (_, plain) = ask(json!({"input":[user,thought,answer,next]})).await;
+        assert!(tok.decode(&plain).contains("<think>check both</think>Checking."));
+        let (_, summary) = ask(json!({"input":[user,first["output"][0],answer,next]})).await;
+        assert_eq!(summary, plain);
+        for (endpoint, messages) in [
+            ("/v1/chat/completions", json!([user,{"role":"assistant","reasoning_content":"check both","content":"Checking."},next])),
+            ("/v1/messages", json!([user,{"role":"assistant","content":[{"type":"thinking","thinking":"check both"},
+                {"type":"text","text":"Checking."}]},next])),
+        ] {
+            let req = json!({"messages":messages,"thinking":{"type":"enabled"},"max_tokens":512,"stream":stream});
+            let (code, body) = send_req(&st, "POST", endpoint, Some(&req)).await;
+            assert_eq!(code, 200, "{body}");
+            let ids = backend.prompts.lock().unwrap().last().unwrap().clone();
+            assert!(tok.decode(&ids).contains("<think>check both</think>Checking."), "{endpoint}");
+        }
+        // Two answers in a row keep their own thoughts.
+        let say = |t: &str| json!({"type":"message","role":"assistant","content":t});
+        let think = |t: &str| json!({"type":"reasoning","content":t});
+        for items in [
+            json!([user,think("first"),say("One."),think("second"),say("Two."),next]),
+            json!([user,think("first"),say("One."),think("sec"),opaque,think("ond"),say("Two."),next]),
+        ] {
+            let (_, two) = ask(json!({"input":items})).await;
+            let prompt = tok.decode(&two);
+            assert!(prompt.contains("<think>first</think>One.") && prompt.contains("<think>second</think>Two."), "{prompt}");
+        }
+        let (_, cleared) = ask(json!({"input":[user,thought,answer,next],"drop_thinking":true})).await;
+        assert!(!tok.decode(&cleared).contains("check both"));
+    }
+    drv.shutdown();
+}
+
+#[tokio::test]
 async fn test_chained_tool_results_follow_the_order_of_the_stored_calls() {
     let tok = ModelTokenizer::builtin_fallback();
     let calls = "<｜DSML｜ calls><｜DSML｜ invoke name=\"paris\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"oslo\"></｜DSML｜ invoke></｜DSML｜ calls>";
