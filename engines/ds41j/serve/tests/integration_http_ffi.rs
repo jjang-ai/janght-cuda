@@ -2282,3 +2282,122 @@ async fn test_responses_counts_generated_reasoning_ids() {
         drv.shutdown();
     }
 }
+
+#[tokio::test]
+async fn stop_in_tool_arguments_keeps_only_finished_calls() {
+    let tok = ModelTokenizer::builtin_fallback();
+    let backend = ScriptedBackend::new(Vec::new(), true);
+    let drv = EngineDriver::spawn_with_tuning(Arc::clone(&backend), 0, 0);
+    let st = ServerState::new(Arc::clone(&drv), Arc::clone(&tok), false, false, None, None);
+    let open = "<｜DSML｜ calls>";
+    let arg = r#"<｜DSML｜ invoke name="save"><｜DSML｜ parameter name="text" string="true">"#;
+    let end = "</｜DSML｜ parameter></｜DSML｜ invoke>";
+    let tool = json!({"type":"function","name":"save","parameters":{"type":"object"}});
+    let msgs = json!([{"role":"user","content":"Save the notes."}]);
+    for prior in [false, true] {
+        let first = if prior { format!("{arg}one{end}") } else { String::new() };
+        let partial = format!("{arg}café 🌍 ");
+        let reply = format!("Before.\n\n{open}{first}{partial}STOPafter{end}</｜DSML｜ calls>More.");
+        let shown = format!("Before.\n\n{}{partial}", if prior { "" } else { open });
+        backend.inner.lock().unwrap().planned_tokens = tok.encode_with_specials(&reply);
+        for stream in [false, true] {
+            for (path, mut req) in [
+                ("/v1/chat/completions", json!({"messages":msgs,"stop":["STOP"],
+                    "tools":[{"type":"function","function":tool}]})),
+                ("/v1/messages", json!({"messages":msgs,"max_tokens":512,"stop_sequences":["STOP"],
+                    "tools":[{"name":"save","input_schema":tool["parameters"]}]})),
+                ("/v1/responses", json!({"input":"Save the notes.","stop":["STOP"],"tools":[tool]})),
+            ] {
+                req["stream"] = json!(stream);
+                req["thinking"] = json!({"type":"disabled"});
+                let (code, _, body) = post_json(&st, path, &req, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert!(!body.contains("after") && !body.contains("More."), "{body}");
+                let rows: Vec<Value> = if stream {
+                    body.lines().filter_map(|l| l.strip_prefix("data: ").filter(|d| *d != "[DONE]"))
+                        .map(|s| serde_json::from_str(s).unwrap()).collect()
+                } else {
+                    vec![serde_json::from_str(&body).unwrap()]
+                };
+                let mut text = String::new();
+                let mut args = String::new();
+                let mut calls = 0;
+                for v in &rows {
+                    if path.ends_with("completions") {
+                        let m = &v["choices"][0][if stream { "delta" } else { "message" }];
+                        text.push_str(m["content"].as_str().unwrap_or(""));
+                        for c in m["tool_calls"].as_array().into_iter().flatten() {
+                            calls += usize::from(c["function"]["name"].is_string());
+                            args.push_str(c["function"]["arguments"].as_str().unwrap_or(""));
+                        }
+                    } else if path.ends_with("messages") {
+                        if stream {
+                            calls += usize::from(v["content_block"]["type"] == "tool_use");
+                            text.push_str(v["delta"]["text"].as_str().unwrap_or(""));
+                            args.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""));
+                        } else {
+                            for b in v["content"].as_array().unwrap() {
+                                if b["type"] == "tool_use" {
+                                    calls += 1;
+                                    args.push_str(&b["input"].to_string());
+                                } else if let Some(t) = b["text"].as_str() {
+                                    text.push_str(t);
+                                }
+                            }
+                        }
+                    } else if stream && v["type"] == "response.output_text.delta" {
+                        text.push_str(v["delta"].as_str().unwrap());
+                    } else if stream && v["type"] == "response.function_call_arguments.delta" {
+                        args.push_str(v["delta"].as_str().unwrap());
+                    }
+                }
+                if path.ends_with("responses") {
+                    let v = if stream { &rows.last().unwrap()["response"] } else { &rows[0] };
+                    assert_eq!(v["status"], "incomplete", "{body}");
+                    assert!(v["incomplete_details"].is_null());
+                    if prior { assert_eq!(v["output"][1]["type"], "function_call"); }
+                    let mut visible = String::new();
+                    for item in v["output"].as_array().unwrap() {
+                        if item["type"] == "function_call" {
+                            calls += 1;
+                            if !stream { args.push_str(item["arguments"].as_str().unwrap()); }
+                        } else if item["type"] == "message" {
+                            visible.push_str(item["content"][0]["text"].as_str().unwrap());
+                        }
+                    }
+                    assert_eq!(visible, shown);
+                    if !stream { text = visible; }
+                    let saved = st.response_store.get(v["id"].as_str().unwrap()).unwrap();
+                    let msg = saved.clean_messages.last().unwrap();
+                    assert_eq!(msg.tool_calls.len(), prior as usize);
+                    assert!(matches!(&msg.blocks[0], janght_serve::template::ContentBlock::Text(t) if t == &shown));
+                }
+                assert_eq!(text, shown, "{path}, stream={stream}");
+                assert_eq!(calls, prior as usize);
+                assert_eq!(args, if prior { r#"{"text":"one"}"# } else { "" });
+            }
+        }
+    }
+    // A stop after a closed invoke is still a normal completion.
+    for suffix in ["STOP", "</｜DSML｜ calls>STOP", "</｜DSML｜ calls>"] {
+        let reply = format!("{open}{arg}one{end}{suffix}");
+        backend.inner.lock().unwrap().planned_tokens = tok.encode_with_specials(&reply);
+        for stream in [false, true] {
+            let req = json!({"input":"Save the notes.", "tools":[tool], "stop":"STOP",
+                "stream":stream, "thinking":{"type":"disabled"}});
+            let (_, _, body) = post_json(&st, "/v1/responses", &req, "").await;
+            if stream {
+                // A held call goes out as one delta, not as a burst of small ones.
+                assert_eq!(body.matches("\"type\":\"response.function_call_arguments.delta\"").count(), 1, "{body}");
+            }
+            let data = if stream {
+                body.lines().filter_map(|s| s.strip_prefix("data: ")).last().unwrap()
+            } else { &body };
+            let v: Value = serde_json::from_str(data).unwrap();
+            let response = if stream { &v["response"] } else { &v };
+            assert_eq!(response["status"], "completed", "{body}");
+            assert_eq!(response["output"][0]["arguments"], r#"{"text":"one"}"#);
+        }
+    }
+    drv.shutdown();
+}

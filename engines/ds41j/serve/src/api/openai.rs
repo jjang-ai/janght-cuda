@@ -304,7 +304,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_with_parser(&gen.raw_text, parser);
+                let mut parsed = parse_with_parser(&gen.raw_text, parser, gen.matched_stop.is_some());
                 if gen.matched_stop.is_none() {
                     parsed.show_unfinished_call();
                 }
@@ -375,6 +375,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let wait_step_cap = compute_wait_step_cap(prompt_len, max_tokens);
     let eos_id = state.tokenizer.eos_token_id();
     let has_stops = stops.iter().any(|s| !s.is_empty());
+    parser.hold_calls_for_stops(has_stops);
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
 
@@ -390,7 +391,8 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     let mut sse_pacer = SsePacer::from_env();
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 let chunk_opt = match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         let mut delta = serde_json::Map::new();
@@ -584,7 +586,7 @@ pub async fn handle_chat_completions<S: AsyncRead + AsyncWrite + Unpin + PeerDis
     } else if !token_delta.is_empty() {
         parser.push(&token_delta, &mut events_buf);
     }
-    parser.finish(&mut events_buf);
+    parser.finish_stream(stop_filter.matched_stop().is_some(), &mut events_buf);
     flush_events!();
 
     // If EOS arrived with zero emitted content/reasoning/tool deltas, emit role once

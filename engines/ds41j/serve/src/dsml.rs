@@ -312,6 +312,9 @@ pub struct StreamingDsmlParser {
     truncated_tool_call: bool,
     /// Bytes pushed so far, and where in them the calls that have not ended yet begin.
     pushed: usize,
+    // A stop can turn the current invoke back into text. Keep the filtered
+    // input until the last event, never the stop sequence or what follows.
+    stop_text: Option<String>,
     unfinished_from: Option<usize>,
     /// Set when a value in the current invoke closed with an unmatched DSML opener inside it.
     suspect_value: bool,
@@ -338,6 +341,7 @@ impl StreamingDsmlParser {
             closed_calls: Vec::new(),
             truncated_tool_call: false,
             pushed: 0,
+            stop_text: None,
             unfinished_from: None,
             suspect_value: false,
         }
@@ -378,7 +382,7 @@ impl StreamingDsmlParser {
         // A cut inside the opening or closing tag of the block itself leaves nothing worth showing.
         self.unfinished_from
             .filter(|_| self.truncated_tool_call() && !(self.single_call && !self.closed_calls.is_empty()))
-            .map(|at| raw[at..].trim())
+            .map(|at| raw[at..].trim_start())
             .filter(|rest| rest.contains(DSML_INVOKE_PREFIX))
             .unwrap_or("")
     }
@@ -392,7 +396,63 @@ impl StreamingDsmlParser {
         self.truncated_tool_call
     }
 
+    pub(crate) fn hold_calls_for_stops(&mut self, has_stops: bool) {
+        if has_stops && self.parse_tools {
+            self.stop_text = Some(String::new());
+        }
+    }
+
+    // Only hold the last open call. Prose, thinking and closed calls still
+    // go out as soon as they are available. Join the arguments of a held call,
+    // so that they go out as one delta and not as a burst of small ones.
+    pub(crate) fn ready_len(&self, events: &mut Vec<StreamEvent>) -> usize {
+        if self.stop_text.is_none() {
+            return events.len();
+        }
+        events.dedup_by(|next, held| match (next, held) {
+            (StreamEvent::ToolArgsDelta { index: a, json_delta: more },
+             StreamEvent::ToolArgsDelta { index: b, json_delta }) if a == b => {
+                json_delta.push_str(more);
+                true
+            }
+            _ => false,
+        });
+        Self::before_open_call(events)
+    }
+
+    fn before_open_call(events: &[StreamEvent]) -> usize {
+        if let Some(StreamEvent::ToolArgsDelta { index, .. }) = events.last() {
+            return events.iter().position(|ev| matches!(ev,
+                StreamEvent::ToolStart { index: i, .. } if i == index)).unwrap_or(events.len());
+        }
+        events.len()
+    }
+
+    pub(crate) fn finish_stream(&mut self, stopped: bool, events: &mut Vec<StreamEvent>) -> bool {
+        if let Some(raw) = self.stop_text.take().filter(|_| stopped) {
+            return self.finish_stopped(&raw, events);
+        }
+        self.finish(events);
+        false
+    }
+
+    fn finish_stopped(&mut self, raw: &str, events: &mut Vec<StreamEvent>) -> bool {
+        let ready = Self::before_open_call(events);
+        self.finish(events);
+        let cut = self.unfinished_call(raw);
+        if cut.is_empty() {
+            return false;
+        }
+        events.truncate(ready);
+        let sep = if self.prose_started { "\n\n" } else { "" };
+        events.push(StreamEvent::TextDelta(format!("{sep}{cut}")));
+        true
+    }
+
     pub fn push(&mut self, delta: &str, out: &mut Vec<StreamEvent>) {
+        if let Some(raw) = &mut self.stop_text {
+            raw.push_str(delta);
+        }
         if !delta.is_empty() {
             self.buf.push_str(delta);
             self.pushed += delta.len();
@@ -927,13 +987,17 @@ pub fn parse_assistant_output(
     thinking_prefilled: bool,
     parse_tools: bool,
 ) -> ParsedAssistantOutput {
-    parse_with_parser(raw, StreamingDsmlParser::new(thinking_prefilled, parse_tools))
+    parse_with_parser(raw, StreamingDsmlParser::new(thinking_prefilled, parse_tools), false)
 }
 
-pub(crate) fn parse_with_parser(raw: &str, mut parser: StreamingDsmlParser) -> ParsedAssistantOutput {
+pub(crate) fn parse_with_parser(raw: &str, mut parser: StreamingDsmlParser, stopped: bool) -> ParsedAssistantOutput {
     let mut events = Vec::new();
     parser.push(raw, &mut events);
-    parser.finish(&mut events);
+    if stopped {
+        parser.finish_stopped(raw, &mut events);
+    } else {
+        parser.finish(&mut events);
+    }
 
     let mut reasoning = String::new();
     let mut content = String::new();
@@ -988,7 +1052,7 @@ pub(crate) fn parse_with_parser(raw: &str, mut parser: StreamingDsmlParser) -> P
         tool_calls,
         segments,
         truncated_tool_call: parser.truncated_tool_call(),
-        unfinished_call: parser.unfinished_call(raw).to_string(),
+        unfinished_call: parser.unfinished_call(raw).trim_end().to_string(),
     }
 }
 

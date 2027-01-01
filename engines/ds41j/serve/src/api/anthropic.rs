@@ -528,7 +528,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_with_parser(&gen.raw_text, parser);
+                let mut parsed = parse_with_parser(&gen.raw_text, parser, gen.matched_stop.is_some());
                 if gen.matched_stop.is_none() {
                     parsed.show_unfinished_call();
                 }
@@ -665,6 +665,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     let wait_step_cap = compute_wait_step_cap(prompt_len, max_tokens);
     let eos_id = state.tokenizer.eos_token_id();
     let has_stops = stops.iter().any(|s| !s.is_empty());
+    parser.hold_calls_for_stops(has_stops);
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
 
@@ -695,7 +696,8 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
 
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         let bidx = match open_block {
@@ -901,7 +903,7 @@ pub async fn handle_messages<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnectC
     } else if !token_delta.is_empty() {
         parser.push(&token_delta, &mut events_buf);
     }
-    parser.finish(&mut events_buf);
+    parser.finish_stream(stop_filter.matched_stop().is_some(), &mut events_buf);
     flush_events!();
     close_open_block!();
 

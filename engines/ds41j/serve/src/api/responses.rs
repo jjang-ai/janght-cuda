@@ -139,8 +139,8 @@ fn response_status(
     }
 }
 
-fn incomplete_details(status: &str) -> Value {
-    if status == "incomplete" {
+fn incomplete_details(status: &str, stopped: bool) -> Value {
+    if status == "incomplete" && !stopped {
         json!({ "reason": "max_output_tokens" })
     } else {
         Value::Null
@@ -445,10 +445,11 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         .await
         {
             Ok(gen) => {
-                let mut parsed = parse_with_parser(&gen.raw_text, parser);
+                let mut parsed = parse_with_parser(&gen.raw_text, parser, gen.matched_stop.is_some());
+                let stopped_call = gen.matched_stop.is_some() && !parsed.unfinished_call.is_empty();
                 let cut_in_text = gen.matched_stop.is_none() && parsed.show_unfinished_call();
                 let status = response_status(
-                    gen.matched_stop.is_some(),
+                    gen.matched_stop.is_some() && !stopped_call,
                     parsed.truncated_tool_call,
                     parsed.tool_calls.len(),
                     gen.finish_reason_code,
@@ -468,10 +469,11 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     } else {
                         format!("msg_ds41_{req_id}_{calls}")
                     };
+                    let has_cut = cut_in_text || (stopped_call && calls == parsed.tool_calls.len());
                     json!({
                         "id": id,
                         "type": "message",
-                        "status": if parsed.truncated_tool_call && !cut_in_text { "completed" } else { status },
+                        "status": if parsed.truncated_tool_call && !has_cut { "completed" } else { status },
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": text, "annotations": []}],
                     })
@@ -506,7 +508,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
                     "object": "response",
                     "created_at": created_at,
                     "status": status,
-                    "incomplete_details": incomplete_details(status),
+                    "incomplete_details": incomplete_details(status, gen.matched_stop.is_some()),
                     "model": model,
                     "instructions": effective_instructions,
                     "previous_response_id": prev_resp.as_ref().map(|p| p.id.as_str()),
@@ -582,6 +584,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     let wait_step_cap = compute_wait_step_cap(prompt_len, max_tokens);
     let eos_id = state.tokenizer.eos_token_id();
     let has_stops = stops.iter().any(|s| !s.is_empty());
+    parser.hold_calls_for_stops(has_stops);
     let mut stop_filter = PostThinkStopFilter::new(stops, encoded.output_starts_in_thinking);
     let mut decoder = StreamingUtf8Decoder::new();
 
@@ -741,7 +744,8 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
 
     macro_rules! flush_events {
         () => {{
-            for ev in events_buf.drain(..) {
+            let ready = parser.ready_len(&mut events_buf);
+            for ev in events_buf.drain(..ready) {
                 match ev {
                     StreamEvent::ReasoningDelta(d) if !d.is_empty() => {
                         full_reasoning.push_str(&d);
@@ -983,10 +987,10 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
     } else if !token_delta.is_empty() {
         parser.push(&token_delta, &mut events_buf);
     }
-    parser.finish(&mut events_buf);
+    let stopped_call = parser.finish_stream(stop_filter.matched_stop().is_some(), &mut events_buf);
     flush_events!();
     let status = response_status(
-        stop_filter.matched_stop().is_some(),
+        stop_filter.matched_stop().is_some() && !stopped_call,
         parser.truncated_tool_call(),
         parser.completed_tool_calls(),
         finish_reason_code,
@@ -1005,7 +1009,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
         "object": "response",
         "created_at": created_at,
         "status": status,
-        "incomplete_details": incomplete_details(status),
+        "incomplete_details": incomplete_details(status, stop_filter.matched_stop().is_some()),
         "model": model,
         "instructions": effective_instructions,
         "previous_response_id": prev_resp.as_ref().map(|p| p.id.as_str()),
@@ -1047,7 +1051,7 @@ pub async fn handle_responses<S: AsyncRead + AsyncWrite + Unpin + PeerDisconnect
             }
         }
         if encoded.tools_active && stop_filter.matched_stop().is_none() {
-            let cut = parser.unfinished_call(&raw);
+            let cut = parser.unfinished_call(&raw).trim_end();
             if !cut.is_empty() {
                 if !content_acc.is_empty() {
                     content_acc.push_str("\n\n");
