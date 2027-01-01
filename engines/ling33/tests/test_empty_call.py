@@ -1,4 +1,4 @@
-"""A call without arguments whose name ends in a stray brace. Ling 3.3 writes these when a call is required."""
+"""Calls without arguments can end after the name or a stray brace."""
 from itertools import product
 import json
 from cpu_server import EOS, server
@@ -54,10 +54,43 @@ def test_stray_brace():
                 assert read(route, s.request("/v1/" + route, body), stream) == (ping, "", True), (route, text, tail, stream, choice)
 
 
+def test_name_at_end():
+    call = [THINK_END, OPEN, *b"ping", EOS]
+    spaced = [THINK_END, OPEN, *b"\n ping\n", EOS]
+    quoted = [THINK_END, *b"<tool_call>ping", EOS]
+    routes = (("chat/completions", CHAT), ("responses", FLAT), ("messages", CLAUDE))
+    with server(*([call, spaced, quoted] * 6)) as s:
+        for (route, tools), stream in product(routes, (False, True)):
+            body = dict(messages=[USER], input="Use the tool.", tools=tools, stream=stream, max_tokens=100)
+            for _ in (call, spaced):
+                assert read(route, s.request("/v1/" + route, body), stream) == ([("ping", "{}")], "", True)
+            assert read(route, s.request("/v1/" + route, body), stream) == ([], "<tool_call>ping", False)
+
+
+def test_optional_arguments():
+    optional = {"type": "object", "properties": {"host": {"type": "string"}}, "required": []}
+    for parameters in ({"$ref": "#/$defs/Args", "$defs": {"Args": optional}},
+                       {"anyOf": [{**optional, "required": ["host"]}, optional]}):
+        with server([THINK_END, OPEN, *b"ping", EOS]) as s:
+            tools = [{"type": "function", "function": {"name": "ping", "parameters": parameters}}]
+            got = read("chat/completions", s.request("/v1/chat/completions", dict(messages=[USER], tools=tools, max_tokens=100)), False)
+            assert got == ([("ping", "{}")], "", True), (parameters, got)
+
+
 def test_other_text_stays():
-    # Not an offered name, an unfinished name, a cut reply and an offered name that really ends in a brace.
+    needs_host = [{"type": "function", "function": {"name": "ping", "parameters": {
+        "type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"]}}}]
+    host = needs_host[0]["function"]["parameters"]
+    def ping(parameters):
+        return [{"type": "function", "function": {"name": "ping", "parameters": parameters}}]
+    hidden = [ping(p) for p in (
+        {"$ref": "#/$defs/Args", "$defs": {"Args": host}}, {"$ref": "#/$defs/Missing"},
+        {"allOf": [{"$ref": "#/$defs/Args"}], "$defs": {"Args": host}},
+        {"anyOf": [host, {**host, "required": ["host", "port"]}]}, {"anyOf": [{"$ref": "#"}] * 9})]
     for text, limit, tools, calls in (
+            (b"ping", 6, CHAT, []), (b"ping", 100, needs_host, []), (b"ping first", 100, CHAT, []),
             (b"pong}", 100, CHAT, []), (b"pin", 100, CHAT, []), (b"ping}", 7, CHAT, []),
+            *((b"ping", 100, tools, []) for tools in hidden),
             (b"ping}", 100, CHAT + [{"type": "function", "function": {"name": "ping}"}}], [])):
         with server(*[[THINK_END, OPEN, *text, EOS]] * 2) as s:
             for stream in (False, True):
@@ -74,4 +107,6 @@ def test_other_text_stays():
 
 if __name__ == "__main__":
     test_stray_brace()
+    test_name_at_end()
+    test_optional_arguments()
     test_other_text_stays()

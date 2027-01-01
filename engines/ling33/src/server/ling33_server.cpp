@@ -299,6 +299,27 @@ struct LingTools {
                 for (const auto& x : opts->arr_val) schema_types(x, root, types, visited);
     }
 
+    // Whether a call with {} would miss an argument. A reference that can't be resolved counts as yes.
+    static bool needs_argument(const Value& s, const Value& root, int& steps) {
+        if (--steps < 0) return true;
+        if (const auto* required = s.find("required"); required && !required->arr_val.empty()) return true;
+        if (const auto* ref = s.find("$ref")) {
+            const auto* at = json_fsm::CompiledSchema::resolve_ref(root, ref->str_val);
+            if (!at || needs_argument(*at, root, steps)) return true;
+        }
+        auto needs = [&](const Value& x) { return needs_argument(x, root, steps); };
+        if (const auto* all = s.find("allOf"); all && std::any_of(all->arr_val.begin(), all->arr_val.end(), needs)) return true;
+        for (const char* key : {"anyOf", "oneOf"}) {
+            const auto* any = s.find(key);
+            if (any && !any->arr_val.empty() && std::all_of(any->arr_val.begin(), any->arr_val.end(), needs)) return true;
+        }
+        return false;
+    }
+    static bool needs_argument(const Value& params) {
+        int steps = 64;
+        return needs_argument(params, params, steps);
+    }
+
     static std::string arg_json(const Value* params, const std::string& key, const std::string& text) {
         const std::string raw = json_fsm::valid_utf8(text);
         Value v;
@@ -1405,14 +1426,20 @@ static void handle_client(int fd, Ling33Engine& engine, const Tokenizer& tok,
         return true;
     };
 
-    // The model can also end its reply right after that stray brace, without the closing token.
+    // A real opening token followed by just an offered name can end at EOS.
     auto end_open_call = [&] {
         if (pending_call.empty() || !matched_stop.empty() || out_ids.empty() || !is_stop_token(out_ids.back())) return false;
         auto name = pending_call.substr(std::strlen("<tool_call>"));
         name.resize(name.find_last_not_of(" \t\r\n") + 1);
         const auto written = name;
         spec.trim_name(name);
-        if (name == written || (!spec.selected.empty() && !spec.selected.count(name)) ||
+        if (name == written) {
+            name.erase(0, name.find_first_not_of(" \t\r\n"));
+            if (name.empty() || name.back() == '}' || !spec.offered.count(name)) return false;
+            const auto p = spec.params.find(name);
+            if (p != spec.params.end() && spec.needs_argument(p->second)) return false;
+        }
+        if ((!spec.selected.empty() && !spec.selected.count(name)) ||
             (!spec.parallel && !tools.empty())) return false;
         tools.push_back({gen_id("call"), name, "{}"});
         pending_call.clear();
