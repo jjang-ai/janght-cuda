@@ -11,16 +11,18 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def model(folder, value):
+def model(folder, value, *, file="model.safetensors", head_only=None):
     folder.mkdir(exist_ok=True)
     header, data = {}, bytearray()
     for name, shape in [("model.word_embeddings", [8, 128]), ("model.norm", [128]),
                         ("lm_head", [8, 128])]:
+        if head_only is not None and (name == "lm_head") != head_only:
+            continue
         start = len(data)
         data.extend(bytes([value, 63]) * (128 if len(shape) == 1 else 1024))
         header[name + ".weight"] = dict(dtype="BF16", shape=shape, data_offsets=[start, len(data)])
     raw = json.dumps(header).encode()
-    (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+    (folder / file).write_bytes(struct.pack("<Q", len(raw)) + raw + data)
     (folder / "tokenizer.json").write_text(json.dumps({"version": value}))
 
 
@@ -82,6 +84,55 @@ extern "C" int rename(const char* src, const char* dst) noexcept {
             subprocess.run(cmd, check=True)
             for name, contents in saved.items():
                 assert (out / name).read_bytes() != contents, name
+
+            # A new two-shard download still has a head from an older split.
+            # Every tensor name exists once, but the indexed head is missing.
+            first = "model-00001-of-00002.safetensors"
+            second = "model-00002-of-00002.safetensors"
+            old = "model-00003-of-00003.safetensors"
+            shard.unlink()
+            model(src, 1, file=old, head_only=True)
+            model(src, 2, file=first, head_only=False)
+            index = src / "model.safetensors.index.json"
+            index.write_text(json.dumps({"weight_map": {
+                "model.word_embeddings.weight": first, "model.norm.weight": first, "lm_head.weight": second}}))
+            good = {p.name: p.read_bytes() for p in out.iterdir()}
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            assert result.returncode > 0 and second in result.stderr and "lm_head.weight" in result.stderr, result.stderr
+            assert {p.name: p.read_bytes() for p in out.iterdir()} == good
+            (src / old).unlink()
+            model(src, 2, file=second, head_only=True)
+
+            def check_pack(warn=False):
+                (out / "rank0.ling33").unlink()
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                assert result.returncode == 0, result.stderr
+                if warn:
+                    assert "WARNING" in result.stderr and index.name in result.stderr, result.stderr
+                assert {p.name: p.read_bytes() for p in out.iterdir()} == good
+
+            check_pack()
+            # The body moved to another indexed shard. The head moved out,
+            # but its indexed file is still present.
+            (src / second).rename(src / "head.safetensors")
+            (src / first).rename(src / second)
+            check_pack()
+
+            # The original index may survive a complete rename or a merge.
+            (src / second).rename(src / "body.safetensors")
+            check_pack()
+            (src / "head.safetensors").unlink()
+            (src / "body.safetensors").unlink()
+            model(src, 2)
+            check_pack()
+
+            # An unreadable index is advisory. Keep packing from the shard headers.
+            index.write_text('{"weight_map":')
+            check_pack(warn=True)
+            index.unlink()
+            index.mkdir()
+            check_pack(warn=True)
+            index.rmdir()
 
             # The server reads sampling defaults from the pack on every start.
             settings = src / "generation_config.json"

@@ -13,6 +13,7 @@
 // ============================================================================
 
 #include "ling33_config.h"
+#include "../../include/ling33_json_fsm.h"
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -424,6 +425,44 @@ public:
 private:
     std::unordered_map<std::string, StEntry> map_;
 };
+
+// A partial download can leave the only copy of a weight in an old shard.
+void check_shard_index(const fs::path& dir, const SafetensorsIndex& shards) {
+    const fs::path index = dir / "model.safetensors.index.json";
+    std::error_code ec;
+    if (fs::symlink_status(index, ec).type() == fs::file_type::not_found) return;
+    auto warn = [&] {
+        std::fprintf(stderr, "[ling33_pack] WARNING: Cannot read %s, using shard headers only\n", index.c_str());
+    };
+    if (!fs::is_regular_file(index, ec)) return warn();
+    std::ifstream in(index);
+    std::string text;
+    json_fsm::JsonValue doc;
+    if (!std::getline(in, text, '\0') || !in.eof() || !json_fsm::parse_json(text, doc)) return warn();
+    const auto* weights = doc.find("weight_map");
+    if (!weights || !weights->is_object()) return warn();
+
+    // Check each file once. A full rename or merge may leave the old index behind.
+    std::map<fs::path, bool> indexed;
+    bool any_present = false;
+    for (const auto& [key, shard] : weights->obj_val) {
+        if (!shard.is_string() || shard.str_val.empty()) return warn();
+        auto [it, added] = indexed.try_emplace((dir / shard.str_val).lexically_normal(), false);
+        if (!added) continue;
+        it->second = fs::exists(it->first, ec);
+        if (ec) return warn();
+        any_present |= it->second;
+    }
+    if (!any_present) return;
+
+    for (const auto& [key, shard] : weights->obj_val) {
+        const auto expected = (dir / shard.str_val).lexically_normal();
+        if (indexed.at(expected) || !shards.has(key)) continue;
+        const auto& actual = shards.get(key).file;
+        if (!indexed.count(fs::path(actual).lexically_normal()))
+            die("Expected " + key + " in " + expected.string() + ", found it in " + actual);
+    }
+}
 
 // Streaming 4096B-aligned Pack Writer (writes header + descriptor table at end!)
 class PackWriter {
@@ -1267,6 +1306,8 @@ int main(int argc, char** argv) {
     const int n_shards = static_cast<int>(shard_paths.size());
     if (n_shards == 0) die("No .safetensors files in " + model_dir);
     std::printf("[ling33_pack] Indexed %d backbone safetensors shards from %s\n", n_shards, model_dir.c_str());
+
+    check_shard_index(model_dir, bb_idx);
 
     // Auto-detect bundled DSpark
     if (dspark_path.empty()) {
