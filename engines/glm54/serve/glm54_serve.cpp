@@ -1961,7 +1961,12 @@ static ParsedResponsesReq parse_responses_req(const std::string& body) {
                         rr.base.messages.back().append_calls(tool_call_text(fn_name, fn_args));
                     } else if (item_type.empty() || item_type == "message") { // a "reasoning" item is not a user message
                         if (cm.role.empty()) cm.role = "user";
-                        rr.base.messages.push_back(std::move(cm));
+                        // Text between or after calls belongs to the same reply.
+                        // Keep its call IDs together so append_results can match them.
+                        if (cm.role == "assistant" && !rr.base.messages.empty() && !rr.base.messages.back().call_ids.empty())
+                            rr.base.messages.back().content += cm.content;
+                        else
+                            rr.base.messages.push_back(std::move(cm));
                     }
                 }
             } else {

@@ -426,6 +426,22 @@ int main() {
         {"type":"function_call_output","call_id":"a","output":"B"},
         {"type":"function_call_output","call_id":"z","output":"A"}]})", "/v1/responses");
     CHECK(has(p, ab), "responses call_id: %s", p.c_str());
+    // Replaying one response with text around two calls. The price came back first.
+    for (const char* stream : {"false", "true"}) {
+        p = prompt(std::string(R"({"stream":)") + stream + R"(,"input":[
+            {"role":"user","content":"Check stock and price."},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Stock."}]},
+            {"type":"function_call","call_id":"c1","name":"stock","arguments":"{}"},
+            {"type":"reasoning","summary":[]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Price."}]},
+            {"type":"function_call","call_id":"c2","name":"price","arguments":"{}"},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Waiting."}]},
+            {"type":"function_call_output","call_id":"c2","output":"25"},
+            {"type":"function_call_output","call_id":"c1","output":"Lookup failed"}]})", "/v1/responses");
+        CHECK(has(p, "Stock.<tool_call>stock</tool_call>Price.<tool_call>price</tool_call>Waiting."
+                     "<|observation|><tool_response>Lookup failed</tool_response><tool_response>25</tool_response>"),
+              "replayed calls and results (stream %s): %s", stream, p.c_str());
+    }
     p = prompt(R"({"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"z","name":"read","input":{}},
         {"type":"tool_use","id":"a","name":"ls","input":{}}]},{"role":"user","content":[
         {"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"B"}]},
